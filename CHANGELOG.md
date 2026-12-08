@@ -11,6 +11,7 @@ publishes via OIDC trusted publishing. See `.agents/skills/release/SKILL.md`.
 
 ### Changed
 
+- Purged arguments show bracketed text instead of XML tags. Summarized calls keep the recovery ref on the paired tool result, not in the argument. If a model copies a legacy tag with a ref missing from session history, the guard asks for the full argument instead of suggesting a lookup that cannot succeed. (#46)
 - Reads of a repo-root `gauntlet.md` or `doc/gauntlet.md` now stay verbatim by default, like `.pi/gauntlet.md`: the default `protectedPaths` entry `**/.pi/gauntlet.md` becomes `**/gauntlet.md`.
 
 ## [2.18.2] - 2026-11-23

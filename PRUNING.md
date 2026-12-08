@@ -1160,20 +1160,20 @@ Short refs (`tN`) always resolve 1:1 - one ref, one record - and are the primary
 
 An indexed call whose result has been summarized loses its long string arguments in the same render its result is stubbed; `context_tree_query` returns both the arguments and the result.
 
-Two exceptions stay separate: an errored call waits `purgeErrors.cooldownTurns` assistant turns (default 2), whether or not it was indexed, so recovery through `context_tree_query` is available only when it was also indexed. A dedup alias is never shrunk: the index stores only the canonical call's arguments, and recovery on the shared ref returns those arguments, not the alias's own prompt.
+An unsummarized errored call waits `purgeErrors.cooldownTurns` assistant turns (default 2), whether or not it was indexed, so recovery through `context_tree_query` is available only when it was also indexed. A dedup alias is never shrunk: the index stores only the canonical call's arguments, and recovery on the shared ref returns those arguments, not the alias's own prompt.
 
 **Shared gates and shape:** `purgeErrors.enabled` controls both sources. The JSON-stringified `block.arguments` body must be at least `purgeErrors.minArgChars` characters (default 500). Only strings longer than 200 characters (`PURGE_STRING_MIN_CHARS` in `src/error-purge.ts`, not configurable) shrink. Keys, JSON types, array lengths, non-string values, and strings of 200 characters or fewer survive. A qualifying body with no long string stays unchanged. Keeping the shape preserves provider schema validation while leaving short paths and commands readable.
 
-Both markers carry the original string length; summarized calls also carry the short ref from the result stub:
+Both placeholders give the original string length. Neither contains a ref: for a summarized call, the paired tool-result stub carries the recovery ref.
 
-```
-<purged-args size="30000" ref="t6"/>
-<purged-errored-args size="30000"/>
-```
+| Call | Rendered argument string |
+|---|---|
+| Summarized | `[Argument omitted from context (30000 chars); see paired tool result for recovery ref]` |
+| Unsummarized error after cooldown | `[Errored argument omitted from context (30000 chars)]` |
 
 **Pairing and source selection:** phase 1 hands phase 2 a map from each stubbed result's resolved occurrence key to its short ref, excluding dedup aliases. Phase 2 pairs results positionally with open same-id tool-call blocks in the preceding assistant turn. Each assistant turn resets the open set, a result consumes its paired call, and any non-assistant/non-toolResult message clears the set. Rewrites target the exact assistant position and block id, so a reused provider id cannot authorize shrinking a sibling call in another turn. Timestamped results use `id@resultTimestamp`; timestamp-less results use the bare id for the handoff lookup, not for selecting a rewrite position.
 
-A result phase 1 stubs has `isError: false`, so its arguments get `<purged-args>` even if the original result errored. Before that stub render, an expired error cooldown can produce `<purged-errored-args>`. Argument purge does not rewrite result content; unsummarized error messages stay visible.
+Once phase 1 stubs a result, its long argument strings get the summarized placeholder even if an earlier render showed the errored placeholder. Argument purge does not rewrite result content; unsummarized error messages stay visible.
 
 **Cadence and identity:** summarized calls have no separate cooldown. Shrinking coincides with the result-stub rewrite; delaying it would invalidate the prefix again on a later turn. Each context render starts from raw history and reapplies the same transformation: for fixed index and recovery-grace state, the emitted prefix bytes are deterministic across fresh-history renders. The input array is returned by identity only when nothing changes, including an already-shrunk input whose markers fall below the string floor.
 
@@ -1181,7 +1181,9 @@ Protected calls and trivial batches have no phase 1 stub and do not qualify thro
 
 **Transform position:** argument purge runs in Phase 2, after stub-replace and supersession and before chain range prune.
 
-**Re-issue guard:** a model repeating a purged call can copy the marker as the new argument. A `tool_call` handler (`purgeMarkerBlockReason` in `src/error-purge.ts`) blocks any call in which a string argument at any depth (`command`, `content`, `edits[].newText`, `tasks[].task`) is only a marker, ignoring surrounding whitespace, so the marker is never run as a command or written to a file. The block reason names each argument path; for `<purged-args>` it gives the `context_tree_query` call for the ref, and for `<purged-errored-args>`, which carries no ref, it asks for a full rewrite. A marker inside longer text passes, so a document that mentions the marker stays writable. The guard runs whether or not pruning is enabled, because a marker the model already copied stays in raw history. It is a backstop, not a fix: each blocked call still costs the model a turn, and the marker stays in the argument slot because provider schema validation needs the argument shape preserved.
+**Re-issue guard:** even when pruning is disabled, the `tool_call` handler blocks a call if a whole string value at any depth (such as `edits[0].newText`) matches either placeholder or a legacy tag (`<purged-args size="30000" ref="t6"/>` or `<purged-errored-args size="30000"/>`). It ignores surrounding whitespace but allows placeholders embedded in longer text.
+
+The refusal names each matching argument path. For a legacy ref, the guard checks the live session index using the same lookup as `context_tree_query`. If `t6` exists, the refusal offers `context_tree_query({ toolCallIds: ["t6"] })` or a full rewrite. If the ref is not in session history, the refusal says so without suggesting a query for it. For a missing ref or a placeholder with no ref, it asks for the full argument and explains how to query an earlier call using a real ref from a pruner summary.
 
 ```
 [stub-replace] → [supersede] → [argument-purge] → [chain-range-prune] → [orphan-sweep]
