@@ -51,6 +51,7 @@ function makeMockIndexer({
 
 describe("summarized argument handoff", () => {
   const prompt = "p".repeat(600);
+  const placeholder = `[Argument omitted from context (${prompt.length} chars); see paired tool result for recovery ref]`;
   const config = { enabled: true, minArgChars: 300, cooldownTurns: 2 };
   const history = (name = "subagent"): any[] => [
     { role: "assistant", content: [{ type: "toolCall", id: "call", name, arguments: { prompt } }] },
@@ -78,7 +79,7 @@ describe("summarized argument handoff", () => {
       if (row.label === "timestamp-less") delete raw[1].timestamp;
       const out = render(raw, indexed(row.key, row.record));
       expect(out[1].content[0].text).toContain("`t6`");
-      expect(out[0].content[0].arguments.prompt).toBe(`<purged-args size="${prompt.length}" ref="t6"/>`);
+      expect(out[0].content[0].arguments.prompt).toBe(placeholder);
       expect(raw[0].content[0].arguments.prompt).toBe(prompt);
       expect(purgeErroredArgs(out, config, new Map([[row.label === "timestamp-less" ? "call" : "call@10", "t6"]]))).toBe(out);
     });
@@ -108,14 +109,14 @@ describe("summarized argument handoff", () => {
     const out = render(raw, indexer);
     expect(out[0]).toBe(raw[0]);
     expect(out[1]).toBe(raw[1]);
-    expect(out[3].content[0].arguments.prompt).toBe('<purged-args size="600" ref="t6"/>');
+    expect(out[3].content[0].arguments.prompt).toBe(placeholder);
     expect(out[4].content[0].text).toContain("`t6`");
   });
 
-  it("uses the same raw-id fallback ref in the stub and argument marker", () => {
+  it("puts the raw-id fallback ref on the stub only", () => {
     const out = render(history(), makeMockIndexer({ summarized: new Set(["call@10"]) }));
     expect(out[1].content[0].text).toContain("`call`");
-    expect(out[0].content[0].arguments.prompt).toBe('<purged-args size="600" ref="call"/>');
+    expect(out[0].content[0].arguments.prompt).toBe(placeholder);
   });
 
   it("advances recovery grace with stub and shrink at the same boundary", () => {
@@ -125,7 +126,7 @@ describe("summarized argument handoff", () => {
     raw.push({ role: "user", content: "next" }, { role: "assistant", content: [] }, { role: "user", content: "again" });
     const out = render(raw, indexer, config, undefined, 1);
     expect(out[1].content[0].text).toContain("`t6`");
-    expect(out[0].content[0].arguments.prompt).toBe(`<purged-args size="600" ref="t6"/>`);
+    expect(out[0].content[0].arguments.prompt).toBe(placeholder);
   });
 
   it("switches aged error markers on indexing and keeps fresh-render prefixes stable", () => {
@@ -133,10 +134,10 @@ describe("summarized argument handoff", () => {
     raw[1].isError = true;
     raw.push({ role: "assistant", content: [] }, { role: "user", content: "next" }, { role: "assistant", content: [] });
     const before = render(structuredClone(raw), makeMockIndexer());
-    expect(before[0].content[0].arguments.prompt).toBe('<purged-errored-args size="600"/>');
+    expect(before[0].content[0].arguments.prompt).toBe("[Errored argument omitted from context (600 chars)]");
     const indexer = indexed();
     const first = render(structuredClone(raw), indexer);
-    expect(first[0].content[0].arguments.prompt).toBe('<purged-args size="600" ref="t6"/>');
+    expect(first[0].content[0].arguments.prompt).toBe(placeholder);
     expect(first[1].isError).toBe(false);
     expect(JSON.stringify(render(structuredClone(raw), indexer))).toBe(JSON.stringify(first));
     const extended = [...structuredClone(raw), { role: "user", content: "continue" }, { role: "assistant", content: [] }];
@@ -151,7 +152,7 @@ describe("summarized argument handoff", () => {
     indexer.registerDuplicate("alias@20", "call@10", () => {});
     raw.push({ role: "assistant", content: [{ type: "toolCall", id: "alias", name: "subagent", arguments: { prompt: "alias".repeat(120) } }] }, { ...raw[1], toolCallId: "alias", timestamp: 20 });
     const out = render(raw, indexer);
-    expect(out[0].content[0].arguments.prompt).toBe('<purged-args size="600" ref="t6"/>');
+    expect(out[0].content[0].arguments.prompt).toBe(placeholder);
     expect(out[2]).toBe(raw[2]);
     expect(out[1].content[0].text).toContain("`t6`");
     expect(out[3].content[0].text).toContain("`t6`");
@@ -457,7 +458,7 @@ describe("pruneMessages", () => {
     const errAsst = out.find((m: any) => m.role === "assistant" && m.timestamp === 100) as any;
     expect(errAsst).toBeDefined();
     expect(errAsst.content[0].arguments.path).toBe("src/foo.ts");
-    expect(errAsst.content[0].arguments.content).toMatch(/^<purged-errored-args size=/);
+    expect(errAsst.content[0].arguments.content).toBe("[Errored argument omitted from context (300 chars)]");
   });
 
   it("spill stub tolerates absent spillBytes/resultPreview", () => {
@@ -688,7 +689,7 @@ describe("pruneMessages recovery grace", () => {
             expect(rendered).not.toBe(result);
             expect(rendered.content[0].text).toContain(`\`t${i + 1}\``);
             expect(rendered.content[0].text).toContain(spilled ? `/blobs/${result.toolCallId}.txt` : "Summarized");
-            if (i > 0) expect(out[1 + i * 2].content[0].arguments.code).toContain("<purged-args");
+            if (i > 0) expect(out[1 + i * 2].content[0].arguments.code).toBe(`[Argument omitted from context (${code.length} chars); see paired tool result for recovery ref]`);
           }
         });
       });

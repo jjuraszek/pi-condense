@@ -5,9 +5,17 @@ import type { ErrorPurgeConfig } from "./types.js";
 // Keep short paths and commands readable while reclaiming large completed-call bodies.
 const PURGE_STRING_MIN_CHARS = 200;
 
+function formatSummarizedPlaceholder(size: number): string {
+  return `[Argument omitted from context (${size} chars); see paired tool result for recovery ref]`;
+}
+
+function formatErroredPlaceholder(size: number): string {
+  return `[Errored argument omitted from context (${size} chars)]`;
+}
+
 function shrinkStrings(
   value: unknown,
-  marker: (size: number) => string = (size) => `<purged-errored-args size="${size}"/>`,
+  marker: (size: number) => string,
 ): [unknown, boolean] {
   if (typeof value === "string") {
     if (value.length > PURGE_STRING_MIN_CHARS) return [marker(value.length), true];
@@ -38,7 +46,7 @@ function shrinkStrings(
   return [value, false];
 }
 
-// The two markers shrinkStrings writes; only the summarized one carries a ref.
+// Only legacy summarized markers carry a ref.
 const PURGE_MARKER = /^\s*<purged-(?:errored-args size="\d+"|args size="\d+" ref="([^"]+)")\/>\s*$/;
 
 function collectMarkerLeaves(value: unknown, path: string, found: string[]): void {
@@ -83,7 +91,7 @@ export function purgeErroredArgs(
 ): any[] {
   if (!config.enabled) return messages;
 
-  const targets = new Map<number, Map<string, { turn: number; ref?: string }>>();
+  const targets = new Map<number, Map<string, { turn: number; summarized: boolean }>>();
   const open = new Map<string, { assistantIndex: number; turn: number }>();
   let turnCount = 0;
   for (let i = 0; i < messages.length; i++) {
@@ -98,11 +106,11 @@ export function purgeErroredArgs(
       const paired = open.get(msg.toolCallId);
       if (!paired) continue;
       open.delete(msg.toolCallId);
-      const ref = summarizedRefs.get(occKey(msg.toolCallId, resultTimestampOf(msg.timestamp)));
-      if (ref === undefined && msg.isError !== true) continue;
+      const summarized = summarizedRefs.has(occKey(msg.toolCallId, resultTimestampOf(msg.timestamp)));
+      if (!summarized && msg.isError !== true) continue;
       let blocks = targets.get(paired.assistantIndex);
       if (!blocks) targets.set(paired.assistantIndex, blocks = new Map());
-      blocks.set(msg.toolCallId, { turn: paired.turn, ref });
+      blocks.set(msg.toolCallId, { turn: paired.turn, summarized });
     } else {
       open.clear();
     }
@@ -122,14 +130,14 @@ export function purgeErroredArgs(
 
       const target = targetsForTurn.get(block.id);
       if (!target) return block;
-      if (target.ref === undefined && turnCount - target.turn < config.cooldownTurns) return block;
+      if (!target.summarized && turnCount - target.turn < config.cooldownTurns) return block;
 
       const argBody = JSON.stringify(block.arguments);
       if (argBody.length < config.minArgChars) return block;
 
       const [shrunk, changed] = shrinkStrings(
         block.arguments,
-        target.ref === undefined ? undefined : (size) => `<purged-args size="${size}" ref="${target.ref}"/>`,
+        target.summarized ? formatSummarizedPlaceholder : formatErroredPlaceholder,
       );
       if (!changed) return block;
 

@@ -75,8 +75,8 @@ export function sizeMessages(messages: any[]): number {
  *     the only consumer (`index.ts` live-reclaim) reads them solely under
  *     `if (result.pruned)`.
  *
- * Tool-call ids, names, and result pairing stay unchanged; eligible argument
- * strings shrink with a ref for recovery through `context_tree_query`.
+ * Tool-call ids, names, and result pairing stay unchanged. For summarized
+ * calls the paired result stub carries the recovery ref, not the argument.
  */
 export function pruneMessages(
   messages: any[],
