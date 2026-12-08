@@ -1811,7 +1811,7 @@ describe("purge marker tool_call guard (#33)", () => {
     expect(bash.reason).toContain('context_tree_query({ toolCallIds: ["t323"] })');
 
     const write = await toolCall(
-      { type: "tool_call", toolCallId: "tc-write", toolName: "write", input: { path: "spec.md", content: '<purged-errored-args size="657"/>' } },
+      { type: "tool_call", toolCallId: "tc-write", toolName: "write", input: { path: "spec.md", content: "[Errored argument omitted from context (657 chars)]" } },
       ctx,
     );
     expect(write.block).toBe(true);
@@ -1821,7 +1821,7 @@ describe("purge marker tool_call guard (#33)", () => {
         type: "tool_call",
         toolCallId: "tc-subagent",
         toolName: "subagent",
-        input: { tasks: [{ agent: "worker", task: '<purged-args size="1887" ref="t127"/>' }] },
+        input: { tasks: [{ agent: "worker", task: " [Argument omitted from context (1887 chars); see paired tool result for recovery ref]\n" }] },
       },
       ctx,
     );

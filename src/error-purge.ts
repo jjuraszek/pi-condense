@@ -47,16 +47,20 @@ function shrinkStrings(
 }
 
 // Only legacy summarized markers carry a ref.
-const PURGE_MARKER = /^\s*<purged-(?:errored-args size="\d+"|args size="\d+" ref="([^"]+)")\/>\s*$/;
+const LEGACY_MARKER = /^<purged-(?:errored-args size="\d+"|args size="\d+" ref="([^"]+)")\/>$/;
+const SUMMARIZED_MARKER = /^\[Argument omitted from context \(\d+ chars\); see paired tool result for recovery ref\]$/;
+const ERRORED_MARKER = /^\[Errored argument omitted from context \(\d+ chars\)\]$/;
 
 function collectMarkerLeaves(value: unknown, path: string, found: string[]): void {
   if (typeof value === "string") {
-    const match = PURGE_MARKER.exec(value);
-    if (!match) return;
+    const text = value.trim();
+    const legacy = LEGACY_MARKER.exec(text);
+    if (!legacy && !SUMMARIZED_MARKER.test(text) && !ERRORED_MARKER.test(text)) return;
+    const ref = legacy?.[1];
     found.push(
-      match[1] === undefined
+      ref === undefined
         ? `- ${path}: this placeholder has no ref; rewrite it in full.`
-        : `- ${path}: recover the original with ${QUERY_TOOL_NAME}({ toolCallIds: ["${match[1]}"] }), or rewrite it in full.`,
+        : `- ${path}: recover the original with ${QUERY_TOOL_NAME}({ toolCallIds: ["${ref}"] }), or rewrite it in full.`,
     );
   } else if (Array.isArray(value)) {
     value.forEach((item, index) => collectMarkerLeaves(item, `${path}[${index}]`, found));

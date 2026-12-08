@@ -401,7 +401,11 @@ describe("purgeMarkerBlockReason", () => {
     ["marker inside other text", { content: `The stub looks like ${summarized} in context.` }],
     ["two markers", { content: `${summarized}\n${errored}` }],
     ["malformed marker", { content: '<purged-args size="900"/>' }],
-    ["marker as an object key", { [summarized]: "value" }],
+    ["quote inside ref", { content: '<purged-args size="900" ref="t3"2"/>' }],
+    ["bracketed marker inside other text", { content: `Example: ${erroredPlaceholder}` }],
+    ["concatenated bracketed markers", { content: erroredPlaceholder.repeat(2) }],
+    ["incomplete bracketed marker", { content: "[Argument omitted from context]" }],
+    ["marker as an object key", { [summarized]: "value", [erroredPlaceholder]: "value" }],
     ["no strings", { limit: 5, flags: [true, null] }],
   ])("allows %s", (_, input) => {
     expect(purgeMarkerBlockReason(input)).toBeUndefined();
@@ -416,7 +420,8 @@ describe("purgeMarkerBlockReason", () => {
     ];
     const purged = purgeErroredArgs(messages, { ...defaultConfig, cooldownTurns: 0 }, new Map([[occKey("tc1", 2), "t6"]]));
     const reissued = [0, 2].map((i) => (purged[i] as any).content[0].arguments);
-    expect(purgeMarkerBlockReason(reissued[0])).toContain('"t6"');
-    expect(purgeMarkerBlockReason(reissued[1])).toContain("rewrite it in full");
+    for (const { command } of reissued) {
+      expect(purgeMarkerBlockReason({ command: `\n${command}\t` })).toContain("- command:");
+    }
   });
 });
