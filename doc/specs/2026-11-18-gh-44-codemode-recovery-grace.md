@@ -1,5 +1,7 @@
 # Recovery grace for scripted lookups: a tool result that records a nested `context_tree_query` earns the grace window
 
+> **Superseded by:** [doc/specs/2026-12-08-gh-46-non-tag-purge-placeholder.md](./2026-12-08-gh-46-non-tag-purge-placeholder.md) - In "Data flow", errored arguments render as `[Errored argument omitted from context (<N> chars)]` instead of `<purged-errored-args>`. The recovery grace window and errored-call cooldown are unchanged.
+
 **Goal:** A tool result whose recorded nested calls include a call named `context_tree_query` is a recovery result: the shared grace check returns its occurrence key for the same window as a direct lookup, so rendering keeps it verbatim and chain compression defers its chain, with no new setting, stored state, or consumer change.
 **Amend-grant:** every later spec amendment in this flow (corrected facts, paths, verification lines, and scope, acceptance-criteria, or public-contract edits alike) applies without asking; only a redraw (changed problem statement, component added, removed, or re-bounded) still stops for you, and the grant never stands in for a spec approval.
 **Engine:** loop
