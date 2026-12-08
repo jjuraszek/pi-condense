@@ -1,5 +1,6 @@
 # Error purge keeps argument shape (#19)
 
+> **Superseded by:** [doc/specs/2026-12-08-gh-46-non-tag-purge-placeholder.md](./2026-12-08-gh-46-non-tag-purge-placeholder.md) - Component - errored placeholder text clause and the After column of the fixture table; Tests - src/pruner.test.ts wiring assertion on the XML tag prefix
 **Goal:** Error purge shrinks the large string values inside a failed tool call's arguments instead of replacing the whole arguments object, so every key, JSON type, and array length survives and pi-ai's request building no longer throws on grammar-constrained tools (`codemode`), while the purge still reclaims the bulk of the space.
 
 Ticket: https://github.com/jjuraszek/pi-condense/issues/19
