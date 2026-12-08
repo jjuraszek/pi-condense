@@ -1799,34 +1799,47 @@ describe("sessions without a UI (#29)", () => {
 
 describe("purge marker tool_call guard (#33)", () => {
   it.each([{ enabled: true }, { enabled: false }])("blocks a call whose argument is a marker, pruning %j", async (options) => {
-    const { handlers, ctx } = await boot(options);
+    const branch = [{ type: "custom", customType: "context-prune-index", data: {
+      backfilled: true,
+      refs: [{ shortId: "t22", toolCallId: "call_abc", resultTimestamp: 12 }],
+      toolCalls: [{ toolCallId: "call_abc", resultTimestamp: 12, toolName: "bash", args: { command: "pwd" }, resultText: "/repo", isError: false, turnIndex: 1, timestamp: 12 }],
+    } }];
+    const { handlers, ctx } = await boot({ ...options, branch });
     await handlers.get("session_start")!({}, ctx);
     const toolCall = handlers.get("tool_call")!;
 
-    const bash = await toolCall(
-      { type: "tool_call", toolCallId: "tc-bash", toolName: "bash", input: { command: '<purged-args size="900" ref="t323"/>' } },
-      ctx,
-    );
-    expect(bash.block).toBe(true);
-    expect(bash.reason).toContain('context_tree_query({ toolCallIds: ["t323"] })');
+    for (const ref of ["t22", "call_abc"]) {
+      const bash = await toolCall(
+        { type: "tool_call", toolCallId: "tc-bash", toolName: "bash", input: { command: `<purged-args size="900" ref="${ref}"/>` } },
+        ctx,
+      );
+      expect(bash.block).toBe(true);
+      expect(bash.reason).toContain(`context_tree_query({ toolCallIds: ["${ref}"] }), or rewrite it in full.`);
+    }
 
     const write = await toolCall(
-      { type: "tool_call", toolCallId: "tc-write", toolName: "write", input: { path: "spec.md", content: '<purged-errored-args size="657"/>' } },
+      { type: "tool_call", toolCallId: "tc-write", toolName: "write", input: { path: "spec.md", content: "[Errored argument omitted from context (657 chars)]" } },
       ctx,
     );
     expect(write.block).toBe(true);
+    expect(write.reason).toContain("content: write the argument in full");
 
     const subagent = await toolCall(
       {
         type: "tool_call",
         toolCallId: "tc-subagent",
         toolName: "subagent",
-        input: { tasks: [{ agent: "worker", task: '<purged-args size="1887" ref="t127"/>' }] },
+        input: { tasks: [
+          { agent: "worker", task: " [Argument omitted from context (1887 chars); see paired tool result for recovery ref]\n" },
+          { agent: "worker", task: '<purged-args size="1887" ref="t24"/>' },
+        ] },
       },
       ctx,
     );
     expect(subagent.block).toBe(true);
-    expect(subagent.reason).toContain("tasks[0].task");
+    expect(subagent.reason).toContain("tasks[0].task: write the argument in full");
+    expect(subagent.reason).toContain('tasks[1].task: ref "t24" is not in session history. Write the argument in full');
+    expect(subagent.reason).not.toContain("toolCallIds");
   });
 
   it("lets a write through when the marker sits inside other text", async () => {

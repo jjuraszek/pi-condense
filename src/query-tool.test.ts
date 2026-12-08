@@ -108,7 +108,8 @@ describe("context_tree_query occurrence handling", () => {
     expectNoOrphanToolResults(raw);
     const out = pruneWithZeroSweepAssertion(raw, idx, undefined, { enabled: true, minArgChars: 300, cooldownTurns: 2 }).messages;
     expectNoOrphanToolResults(out);
-    expect(out[0].content[0].arguments.prompt).toBe(`<purged-args size="${prompt.length}" ref="t6"/>`);
+    const placeholder = `[Argument omitted from context (${prompt.length} chars); see paired tool result for recovery ref]`;
+    expect(out[0].content[0].arguments.prompt).toBe(placeholder);
     expect(out[2].content[0].arguments.prompt).toBe(aliasPrompt);
     const aliasRef = idx.getShortRefForToolCallId("alias@20");
     expect(aliasRef).toBe("t6");
@@ -117,7 +118,7 @@ describe("context_tree_query occurrence handling", () => {
     expect(text).toContain(`Args: ${JSON.stringify({ prompt }, null, 2)}`);
     expect(text).toContain("shared original output");
     expect(text).not.toContain(aliasPrompt);
-    expect(text).not.toContain("<purged-args");
+    expect(text).not.toContain(placeholder);
   });
   test("a bare id with two occurrences returns both blocks, chronologically", async () => {
     const idx = new ToolCallIndexer();

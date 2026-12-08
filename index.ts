@@ -1207,7 +1207,7 @@ export default function (pi: ExtensionAPI) {
   // ── tool_call: refuse a call whose argument is a purge marker ─────────────
   // Independent of `enabled`: a marker the model already copied stays in raw history.
   pi.on("tool_call", async (event) => {
-    const reason = purgeMarkerBlockReason(event.input);
+    const reason = purgeMarkerBlockReason(event.input, (ref) => indexer.getRecordsForId(ref).length > 0);
     return reason ? { block: true, reason } : undefined;
   });
 

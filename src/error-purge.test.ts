@@ -11,7 +11,7 @@ const defaultConfig: ErrorPurgeConfig = {
 };
 
 const LONG = "x".repeat(300);
-const PLACEHOLDER_RE = /^<purged-errored-args size="\d+"\/>$/;
+const erroredPlaceholder = `[Errored argument omitted from context (${LONG.length} chars)]`;
 
 function makeAssistant(toolCallId: string, argsObj: any, turnN?: number) {
   return {
@@ -77,7 +77,7 @@ describe("purgeErroredArgs", () => {
     expect(result).not.toBe(messages);
     const purgedAsst = result[0] as any;
     expect(purgedAsst.content[0].arguments).toEqual({
-      content: `<purged-errored-args size="${LONG.length}"/>`,
+      content: erroredPlaceholder,
     });
     // toolResult stays unchanged
     expect((result[1] as any).content[0].text).toBe("Error: file not found");
@@ -134,7 +134,7 @@ describe("purgeErroredArgs", () => {
     const asst = result[0] as any;
     // errored one is purged
     expect(asst.content[0].arguments).toEqual({
-      content: `<purged-errored-args size="${LONG.length}"/>`,
+      content: erroredPlaceholder,
     });
     // non-errored one is untouched
     expect(asst.content[1].arguments).toEqual(okArgs);
@@ -171,7 +171,7 @@ describe("purgeErroredArgs", () => {
     ];
     const result = purgeErroredArgs(messages, { ...defaultConfig, cooldownTurns: 2, minArgChars: 5 });
     expect(result).not.toBe(messages);
-    expect((result[0] as any).content[0].arguments.content).toMatch(PLACEHOLDER_RE);
+    expect((result[0] as any).content[0].arguments.content).toBe(erroredPlaceholder);
   });
 
   it("one-below-cooldown boundary: age === cooldownTurns - 1 is NOT purged", () => {
@@ -205,14 +205,14 @@ describe("purgeErroredArgs", () => {
     expect(result).not.toBe(messages);
     expect(typeof args.code).toBe("string");
     expect(Object.keys(args)).toEqual(["code"]);
-    expect(args.code).toBe('<purged-errored-args size="1000"/>');
+    expect(args.code).toBe("[Errored argument omitted from context (1000 chars)]");
     expect(JSON.stringify(args).length).toBeLessThan(500);
   });
 
   it("write-shaped call keeps path verbatim and shrinks content", () => {
     const { args } = purgedAfterCooldown({ path: "src/foo.ts", content: "x".repeat(30000) }, "write", 500);
     expect(args.path).toBe("src/foo.ts");
-    expect(args.content).toBe('<purged-errored-args size="30000"/>');
+    expect(args.content).toBe("[Errored argument omitted from context (30000 chars)]");
     expect(JSON.stringify(args).length).toBeLessThan(100);
   });
 
@@ -228,8 +228,8 @@ describe("purgeErroredArgs", () => {
     expect(args.path).toBe("src/foo.ts");
     expect(Array.isArray(args.edits)).toBe(true);
     expect(args.edits).toHaveLength(2);
-    expect(args.edits[0]).toEqual({ oldText: '<purged-errored-args size="15000"/>', newText: "x" });
-    expect(args.edits[1]).toEqual({ oldText: "y", newText: '<purged-errored-args size="15000"/>' });
+    expect(args.edits[0]).toEqual({ oldText: "[Errored argument omitted from context (15000 chars)]", newText: "x" });
+    expect(args.edits[1]).toEqual({ oldText: "y", newText: "[Errored argument omitted from context (15000 chars)]" });
     expect(JSON.stringify(args).length).toBeLessThan(500);
   });
 
@@ -239,7 +239,7 @@ describe("purgeErroredArgs", () => {
     expect(args.force).toBe(true);
     expect(args.z).toBeNull();
     expect(args.s).toBe("short");
-    expect(args.big).toBe('<purged-errored-args size="201"/>');
+    expect(args.big).toBe("[Errored argument omitted from context (201 chars)]");
   });
 
   it("a string of exactly 200 chars stays verbatim", () => {
@@ -263,7 +263,7 @@ describe("purgeErroredArgs", () => {
     const original = JSON.parse(`{"__proto__":"${LONG}","content":"${LONG}"}`);
     const { args } = purgedAfterCooldown(original, "write", 10);
     expect(Object.keys(args)).toEqual(Object.keys(original));
-    expect(args.__proto__).toBe('<purged-errored-args size="300"/>');
+    expect(args.__proto__).toBe(erroredPlaceholder);
   });
 
   it("never mutates the original nested arguments", () => {
@@ -275,7 +275,7 @@ describe("purgeErroredArgs", () => {
 });
 
 describe("positional argument purge", () => {
-  const marker = '<purged-args size="600" ref="t6"/>';
+  const marker = "[Argument omitted from context (600 chars); see paired tool result for recovery ref]";
   const body = "x".repeat(600);
 
   it.each([
@@ -294,7 +294,7 @@ describe("positional argument purge", () => {
     if (changed) {
       expect(result).not.toBe(messages);
       expect((result[0] as any).content[0].arguments).toEqual(
-        typeof args === "string" ? marker : { code: `<purged-args size="${args.code.length}" ref="t6"/>` },
+        typeof args === "string" ? marker : { code: `[Argument omitted from context (${args.code.length} chars); see paired tool result for recovery ref]` },
       );
     } else expect(result).toBe(messages);
     expect(purgeErroredArgs(result, { ...defaultConfig, minArgChars }, refs)).toBe(result);
@@ -357,7 +357,7 @@ describe("positional argument purge", () => {
     expectNoOrphanToolResults(result);
     expect(result[0]).toBe(first);
     expect((result[result.length - 2] as any).content[0].arguments.code).toBe(
-      source === "summarized" ? marker : '<purged-errored-args size="600"/>',
+      source === "summarized" ? marker : "[Errored argument omitted from context (600 chars)]",
     );
   });
 });
@@ -366,17 +366,15 @@ describe("purgeMarkerBlockReason", () => {
   const summarized = '<purged-args size="900" ref="t323"/>';
   const errored = '<purged-errored-args size="657"/>';
 
-  it("names context_tree_query and the ref for a summarized marker", () => {
-    const reason = purgeMarkerBlockReason({ command: summarized });
-    expect(reason).toContain("command");
-    expect(reason).toContain('context_tree_query({ toolCallIds: ["t323"] })');
+  it.each(["t323", "call_abc", "call\\path\npart"])("offers recovery or a rewrite for indexed ref %j", (ref) => {
+    const reason = purgeMarkerBlockReason({ command: `<purged-args size="900" ref="${ref}"/>` }, (id) => id === ref);
+    expect(reason).toContain(`- command: recover the original with context_tree_query({ toolCallIds: [${JSON.stringify(ref)}] }), or rewrite it in full.`);
   });
 
-  it("asks for a full rewrite when the marker carries no ref", () => {
-    const reason = purgeMarkerBlockReason({ path: "doc/spec.md", content: errored });
-    expect(reason).toContain("content");
-    expect(reason).toContain("rewrite it in full");
-    expect(reason).not.toContain("context_tree_query");
+  it.each([errored, erroredPlaceholder, "[Argument omitted from context (250 chars); see paired tool result for recovery ref]"])("asks for a full argument when %s carries no ref", (content) => {
+    const reason = purgeMarkerBlockReason({ path: "doc/spec.md", content }, () => false);
+    expect(reason).toContain("- content: write the argument in full; to look up an earlier tool call that was summarized, pass a real ref from a pruner summary to context_tree_query.");
+    expect(reason).not.toContain("toolCallIds");
   });
 
   it("finds nested leaves and reports each path", () => {
@@ -384,27 +382,34 @@ describe("purgeMarkerBlockReason", () => {
       tasks: [
         { agent: "worker", task: "short task" },
         { agent: "worker", task: '<purged-args size="1887" ref="t127"/>' },
+        { agent: "worker", task: '<purged-args size="300" ref="call\\path\npart"/>' },
       ],
       edits: [{ oldText: "a", newText: errored }],
-    });
+    }, (ref) => ref === "t127");
     expect(reason).toContain("tasks[1].task");
     expect(reason).toContain('context_tree_query({ toolCallIds: ["t127"] })');
+    expect(reason).toContain('- tasks[2].task: ref "call\\\\path\\npart" is not in session history. Write the argument in full; to look up an earlier tool call that was summarized, pass a real ref from a pruner summary to context_tree_query.');
+    expect(reason).not.toContain('toolCallIds: ["call');
     expect(reason).toContain("edits[0].newText");
     expect(reason).not.toContain("tasks[0]");
   });
 
   it("matches a marker padded only by whitespace", () => {
-    expect(purgeMarkerBlockReason({ content: `${summarized}\n` })).toContain("t323");
+    expect(purgeMarkerBlockReason({ content: `${summarized}\n` }, (ref) => ref === "t323")).toContain("t323");
   });
 
   it.each([
     ["marker inside other text", { content: `The stub looks like ${summarized} in context.` }],
     ["two markers", { content: `${summarized}\n${errored}` }],
     ["malformed marker", { content: '<purged-args size="900"/>' }],
-    ["marker as an object key", { [summarized]: "value" }],
+    ["quote inside ref", { content: '<purged-args size="900" ref="t3"2"/>' }],
+    ["bracketed marker inside other text", { content: `Example: ${erroredPlaceholder}` }],
+    ["concatenated bracketed markers", { content: erroredPlaceholder.repeat(2) }],
+    ["incomplete bracketed marker", { content: "[Argument omitted from context]" }],
+    ["marker as an object key", { [summarized]: "value", [erroredPlaceholder]: "value" }],
     ["no strings", { limit: 5, flags: [true, null] }],
   ])("allows %s", (_, input) => {
-    expect(purgeMarkerBlockReason(input)).toBeUndefined();
+    expect(purgeMarkerBlockReason(input, () => false)).toBeUndefined();
   });
 
   it("recognizes every marker purgeErroredArgs emits", () => {
@@ -416,7 +421,8 @@ describe("purgeMarkerBlockReason", () => {
     ];
     const purged = purgeErroredArgs(messages, { ...defaultConfig, cooldownTurns: 0 }, new Map([[occKey("tc1", 2), "t6"]]));
     const reissued = [0, 2].map((i) => (purged[i] as any).content[0].arguments);
-    expect(purgeMarkerBlockReason(reissued[0])).toContain('"t6"');
-    expect(purgeMarkerBlockReason(reissued[1])).toContain("rewrite it in full");
+    for (const { command } of reissued) {
+      expect(purgeMarkerBlockReason({ command: `\n${command}\t` }, () => false)).toContain("- command:");
+    }
   });
 });

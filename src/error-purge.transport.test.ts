@@ -3,6 +3,7 @@ import { getGrammarToolInput } from "@earendil-works/pi-ai/api/constrained-sampl
 import { stream } from "@earendil-works/pi-ai/api/openai-completions";
 import type { Model, Tool } from "@earendil-works/pi-ai";
 import { purgeErroredArgs } from "./error-purge.js";
+import { occKey } from "./occurrence-key.js";
 
 // Chat Completions and Responses share getGrammarToolInput; one transport covers the throw.
 const model: Model<"openai-completions"> = {
@@ -59,10 +60,10 @@ async function request(messages: any[]) {
 describe("error purge x pi-ai grammar tools (#19)", () => {
   const config = { enabled: true, cooldownTurns: 2, minArgChars: 500 };
 
-  it("purged codemode args pass getGrammarToolInput (reporter repro)", () => {
-    const purged = purgeErroredArgs(history({ code: "x".repeat(1000) }), config);
+  it("summarized codemode args pass getGrammarToolInput without a ref in the code", () => {
+    const purged = purgeErroredArgs(history({ code: "x".repeat(1000) }), config, new Map([[occKey("tc1", 3), "t6"]]));
     const args = purged[2].content[0].arguments;
-    expect(typeof args.code).toBe("string");
+    expect(args.code).toBe("[Argument omitted from context (1000 chars); see paired tool result for recovery ref]");
     expect(Object.keys(args)).toEqual(["code"]);
     expect(JSON.stringify(args).length).toBeLessThan(500);
     expect(() => getGrammarToolInput("codemode", args, "code")).not.toThrow();
@@ -70,7 +71,7 @@ describe("error purge x pi-ai grammar tools (#19)", () => {
 
   it("request building succeeds on purged history; failure is the connection, not the grammar", async () => {
     const purged = purgeErroredArgs(history({ code: "x".repeat(1000) }), config);
-    expect(purged[2].content[0].arguments.code).toMatch(/^<purged-errored-args size=/);
+    expect(purged[2].content[0].arguments.code).toBe("[Errored argument omitted from context (1000 chars)]");
     const { result, calls } = await request(purged);
     expect(result.stopReason).toBe("error");
     // The OpenAI SDK wraps fetch rejections in APIConnectionError and drops the cause message.

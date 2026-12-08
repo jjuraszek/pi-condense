@@ -1,5 +1,6 @@
 # Multi-stage context retention: argument purge and range-aware supersession
 
+> **Superseded by:** [doc/specs/2026-12-08-gh-46-non-tag-purge-placeholder.md](./2026-12-08-gh-46-non-tag-purge-placeholder.md) - Change 1: phase 2 becomes argument purge - Marker rule (XML tag text, ref carried in the argument); Tests - XML tag text expected in the src/error-purge.test.ts and src/pruner.test.ts bullets
 **Goal:** A long multi-stage session (a pi-gauntlet brainstorm -> plan -> implement run) stops carrying two kinds of content that no longer serve the current stage: the large arguments of tool calls whose results have already been summarized (subagent task prompts, 5-40k chars each) and the chunks of an over-cap protected file that a path-only supersession rule stubs even though no later read covers them. Both changes extend existing phases (2 argument purge, 1b supersession) with no new config keys, no new session entry types, and no extra prompt-cache rewrite moments.
 **Amend-grant:** every later spec amendment in this flow (corrected facts, paths, verification lines, and scope, acceptance-criteria, or public-contract edits alike) applies without asking; only a redraw (changed problem statement, component added, removed, or re-bounded) still stops for you, and the grant never stands in for a spec approval.
 

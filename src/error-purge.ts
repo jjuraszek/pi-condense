@@ -5,9 +5,17 @@ import type { ErrorPurgeConfig } from "./types.js";
 // Keep short paths and commands readable while reclaiming large completed-call bodies.
 const PURGE_STRING_MIN_CHARS = 200;
 
+function formatSummarizedPlaceholder(size: number): string {
+  return `[Argument omitted from context (${size} chars); see paired tool result for recovery ref]`;
+}
+
+function formatErroredPlaceholder(size: number): string {
+  return `[Errored argument omitted from context (${size} chars)]`;
+}
+
 function shrinkStrings(
   value: unknown,
-  marker: (size: number) => string = (size) => `<purged-errored-args size="${size}"/>`,
+  marker: (size: number) => string,
 ): [unknown, boolean] {
   if (typeof value === "string") {
     if (value.length > PURGE_STRING_MIN_CHARS) return [marker(value.length), true];
@@ -38,18 +46,19 @@ function shrinkStrings(
   return [value, false];
 }
 
-// The two markers shrinkStrings writes; only the summarized one carries a ref.
-const PURGE_MARKER = /^\s*<purged-(?:errored-args size="\d+"|args size="\d+" ref="([^"]+)")\/>\s*$/;
+// Only legacy summarized markers carry a ref.
+const LEGACY_MARKER = /^<purged-(?:errored-args size="\d+"|args size="\d+" ref="([^"]+)")\/>$/;
+const SUMMARIZED_MARKER = /^\[Argument omitted from context \(\d+ chars\); see paired tool result for recovery ref\]$/;
+const ERRORED_MARKER = /^\[Errored argument omitted from context \(\d+ chars\)\]$/;
 
-function collectMarkerLeaves(value: unknown, path: string, found: string[]): void {
+type MarkerLeaf = { path: string; ref?: string };
+
+function collectMarkerLeaves(value: unknown, path: string, found: MarkerLeaf[]): void {
   if (typeof value === "string") {
-    const match = PURGE_MARKER.exec(value);
-    if (!match) return;
-    found.push(
-      match[1] === undefined
-        ? `- ${path}: this placeholder has no ref; rewrite it in full.`
-        : `- ${path}: recover the original with ${QUERY_TOOL_NAME}({ toolCallIds: ["${match[1]}"] }), or rewrite it in full.`,
-    );
+    const text = value.trim();
+    const legacy = LEGACY_MARKER.exec(text);
+    if (!legacy && !SUMMARIZED_MARKER.test(text) && !ERRORED_MARKER.test(text)) return;
+    found.push({ path, ref: legacy?.[1] });
   } else if (Array.isArray(value)) {
     value.forEach((item, index) => collectMarkerLeaves(item, `${path}[${index}]`, found));
   } else if (value !== null && typeof value === "object") {
@@ -61,13 +70,22 @@ function collectMarkerLeaves(value: unknown, path: string, found: string[]): voi
  * A model re-issuing a purged call can copy the marker as the argument.
  * Returns the refusal for a call with a string argument that is only a marker; a marker inside longer text passes.
  */
-export function purgeMarkerBlockReason(input: Record<string, unknown>): string | undefined {
-  const found: string[] = [];
+export function purgeMarkerBlockReason(
+  input: Record<string, unknown>,
+  hasRef: (ref: string) => boolean,
+): string | undefined {
+  const found: MarkerLeaf[] = [];
   collectMarkerLeaves(input, "", found);
   if (found.length === 0) return undefined;
   return [
     "pi-condense blocked this call. A purge placeholder marks where a long argument was removed from context; it is not the argument's value.",
-    ...found,
+    ...found.map(({ path, ref }) => {
+      if (ref !== undefined && hasRef(ref)) {
+        return `- ${path}: recover the original with ${QUERY_TOOL_NAME}({ toolCallIds: [${JSON.stringify(ref)}] }), or rewrite it in full.`;
+      }
+      const instruction = ref === undefined ? "write" : `ref ${JSON.stringify(ref)} is not in session history. Write`;
+      return `- ${path}: ${instruction} the argument in full; to look up an earlier tool call that was summarized, pass a real ref from a pruner summary to ${QUERY_TOOL_NAME}.`;
+    }),
     "Call the tool again with the real value.",
   ].join("\n");
 }
@@ -83,7 +101,7 @@ export function purgeErroredArgs(
 ): any[] {
   if (!config.enabled) return messages;
 
-  const targets = new Map<number, Map<string, { turn: number; ref?: string }>>();
+  const targets = new Map<number, Map<string, { turn: number; summarized: boolean }>>();
   const open = new Map<string, { assistantIndex: number; turn: number }>();
   let turnCount = 0;
   for (let i = 0; i < messages.length; i++) {
@@ -98,11 +116,11 @@ export function purgeErroredArgs(
       const paired = open.get(msg.toolCallId);
       if (!paired) continue;
       open.delete(msg.toolCallId);
-      const ref = summarizedRefs.get(occKey(msg.toolCallId, resultTimestampOf(msg.timestamp)));
-      if (ref === undefined && msg.isError !== true) continue;
+      const summarized = summarizedRefs.has(occKey(msg.toolCallId, resultTimestampOf(msg.timestamp)));
+      if (!summarized && msg.isError !== true) continue;
       let blocks = targets.get(paired.assistantIndex);
       if (!blocks) targets.set(paired.assistantIndex, blocks = new Map());
-      blocks.set(msg.toolCallId, { turn: paired.turn, ref });
+      blocks.set(msg.toolCallId, { turn: paired.turn, summarized });
     } else {
       open.clear();
     }
@@ -122,14 +140,14 @@ export function purgeErroredArgs(
 
       const target = targetsForTurn.get(block.id);
       if (!target) return block;
-      if (target.ref === undefined && turnCount - target.turn < config.cooldownTurns) return block;
+      if (!target.summarized && turnCount - target.turn < config.cooldownTurns) return block;
 
       const argBody = JSON.stringify(block.arguments);
       if (argBody.length < config.minArgChars) return block;
 
       const [shrunk, changed] = shrinkStrings(
         block.arguments,
-        target.ref === undefined ? undefined : (size) => `<purged-args size="${size}" ref="${target.ref}"/>`,
+        target.summarized ? formatSummarizedPlaceholder : formatErroredPlaceholder,
       );
       if (!changed) return block;
 
