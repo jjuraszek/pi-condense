@@ -366,17 +366,15 @@ describe("purgeMarkerBlockReason", () => {
   const summarized = '<purged-args size="900" ref="t323"/>';
   const errored = '<purged-errored-args size="657"/>';
 
-  it("names context_tree_query and the ref for a summarized marker", () => {
-    const reason = purgeMarkerBlockReason({ command: summarized });
-    expect(reason).toContain("command");
-    expect(reason).toContain('context_tree_query({ toolCallIds: ["t323"] })');
+  it.each(["t323", "call_abc", "call\\path\npart"])("offers recovery or a rewrite for indexed ref %j", (ref) => {
+    const reason = purgeMarkerBlockReason({ command: `<purged-args size="900" ref="${ref}"/>` }, (id) => id === ref);
+    expect(reason).toContain(`- command: recover the original with context_tree_query({ toolCallIds: [${JSON.stringify(ref)}] }), or rewrite it in full.`);
   });
 
-  it("asks for a full rewrite when the marker carries no ref", () => {
-    const reason = purgeMarkerBlockReason({ path: "doc/spec.md", content: errored });
-    expect(reason).toContain("content");
-    expect(reason).toContain("rewrite it in full");
-    expect(reason).not.toContain("context_tree_query");
+  it.each([errored, erroredPlaceholder, "[Argument omitted from context (250 chars); see paired tool result for recovery ref]"])("asks for a full argument when %s carries no ref", (content) => {
+    const reason = purgeMarkerBlockReason({ path: "doc/spec.md", content }, () => false);
+    expect(reason).toContain("- content: write the argument in full; to look up an earlier tool call that was summarized, pass a real ref from a pruner summary to context_tree_query.");
+    expect(reason).not.toContain("toolCallIds");
   });
 
   it("finds nested leaves and reports each path", () => {
@@ -384,17 +382,20 @@ describe("purgeMarkerBlockReason", () => {
       tasks: [
         { agent: "worker", task: "short task" },
         { agent: "worker", task: '<purged-args size="1887" ref="t127"/>' },
+        { agent: "worker", task: '<purged-args size="300" ref="call\\path\npart"/>' },
       ],
       edits: [{ oldText: "a", newText: errored }],
-    });
+    }, (ref) => ref === "t127");
     expect(reason).toContain("tasks[1].task");
     expect(reason).toContain('context_tree_query({ toolCallIds: ["t127"] })');
+    expect(reason).toContain('- tasks[2].task: ref "call\\\\path\\npart" is not in session history. Write the argument in full; to look up an earlier tool call that was summarized, pass a real ref from a pruner summary to context_tree_query.');
+    expect(reason).not.toContain('toolCallIds: ["call');
     expect(reason).toContain("edits[0].newText");
     expect(reason).not.toContain("tasks[0]");
   });
 
   it("matches a marker padded only by whitespace", () => {
-    expect(purgeMarkerBlockReason({ content: `${summarized}\n` })).toContain("t323");
+    expect(purgeMarkerBlockReason({ content: `${summarized}\n` }, (ref) => ref === "t323")).toContain("t323");
   });
 
   it.each([
@@ -408,7 +409,7 @@ describe("purgeMarkerBlockReason", () => {
     ["marker as an object key", { [summarized]: "value", [erroredPlaceholder]: "value" }],
     ["no strings", { limit: 5, flags: [true, null] }],
   ])("allows %s", (_, input) => {
-    expect(purgeMarkerBlockReason(input)).toBeUndefined();
+    expect(purgeMarkerBlockReason(input, () => false)).toBeUndefined();
   });
 
   it("recognizes every marker purgeErroredArgs emits", () => {
@@ -421,7 +422,7 @@ describe("purgeMarkerBlockReason", () => {
     const purged = purgeErroredArgs(messages, { ...defaultConfig, cooldownTurns: 0 }, new Map([[occKey("tc1", 2), "t6"]]));
     const reissued = [0, 2].map((i) => (purged[i] as any).content[0].arguments);
     for (const { command } of reissued) {
-      expect(purgeMarkerBlockReason({ command: `\n${command}\t` })).toContain("- command:");
+      expect(purgeMarkerBlockReason({ command: `\n${command}\t` }, () => false)).toContain("- command:");
     }
   });
 });

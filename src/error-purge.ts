@@ -51,17 +51,14 @@ const LEGACY_MARKER = /^<purged-(?:errored-args size="\d+"|args size="\d+" ref="
 const SUMMARIZED_MARKER = /^\[Argument omitted from context \(\d+ chars\); see paired tool result for recovery ref\]$/;
 const ERRORED_MARKER = /^\[Errored argument omitted from context \(\d+ chars\)\]$/;
 
-function collectMarkerLeaves(value: unknown, path: string, found: string[]): void {
+type MarkerLeaf = { path: string; ref?: string };
+
+function collectMarkerLeaves(value: unknown, path: string, found: MarkerLeaf[]): void {
   if (typeof value === "string") {
     const text = value.trim();
     const legacy = LEGACY_MARKER.exec(text);
     if (!legacy && !SUMMARIZED_MARKER.test(text) && !ERRORED_MARKER.test(text)) return;
-    const ref = legacy?.[1];
-    found.push(
-      ref === undefined
-        ? `- ${path}: this placeholder has no ref; rewrite it in full.`
-        : `- ${path}: recover the original with ${QUERY_TOOL_NAME}({ toolCallIds: ["${ref}"] }), or rewrite it in full.`,
-    );
+    found.push({ path, ref: legacy?.[1] });
   } else if (Array.isArray(value)) {
     value.forEach((item, index) => collectMarkerLeaves(item, `${path}[${index}]`, found));
   } else if (value !== null && typeof value === "object") {
@@ -73,13 +70,22 @@ function collectMarkerLeaves(value: unknown, path: string, found: string[]): voi
  * A model re-issuing a purged call can copy the marker as the argument.
  * Returns the refusal for a call with a string argument that is only a marker; a marker inside longer text passes.
  */
-export function purgeMarkerBlockReason(input: Record<string, unknown>): string | undefined {
-  const found: string[] = [];
+export function purgeMarkerBlockReason(
+  input: Record<string, unknown>,
+  hasRef: (ref: string) => boolean,
+): string | undefined {
+  const found: MarkerLeaf[] = [];
   collectMarkerLeaves(input, "", found);
   if (found.length === 0) return undefined;
   return [
     "pi-condense blocked this call. A purge placeholder marks where a long argument was removed from context; it is not the argument's value.",
-    ...found,
+    ...found.map(({ path, ref }) => {
+      if (ref !== undefined && hasRef(ref)) {
+        return `- ${path}: recover the original with ${QUERY_TOOL_NAME}({ toolCallIds: [${JSON.stringify(ref)}] }), or rewrite it in full.`;
+      }
+      const instruction = ref === undefined ? "write" : `ref ${JSON.stringify(ref)} is not in session history. Write`;
+      return `- ${path}: ${instruction} the argument in full; to look up an earlier tool call that was summarized, pass a real ref from a pruner summary to ${QUERY_TOOL_NAME}.`;
+    }),
     "Call the tool again with the real value.",
   ].join("\n");
 }
