@@ -1054,3 +1054,22 @@ describe("compressEligible - idle retention through the real indexer, spill, and
     await rm(sessionDir, { recursive: true, force: true });
   });
 });
+
+describe("selectEligible warm batch gate", () => {
+  it("defers 4-7 closed tool-using chains under rollingWindow=3 and minBatchChains=5, then selects 5 oldest at 8", () => {
+    const select = selectEligible as (
+      chains: ChainRange[],
+      rollingWindow: number,
+      alreadyCompressed: Set<number>,
+      inGraceToolCallIds?: Set<string>,
+      minBatchChains?: number,
+    ) => ChainRange[];
+    const chains = Array.from({ length: 8 }, (_, i) => closed((i + 1) * 1000));
+    for (const count of [4, 5, 6, 7]) {
+      expect(select(chains.slice(0, count), 3, new Set(), new Set(), 5)).toEqual([]);
+    }
+    expect(select(chains, 3, new Set(), new Set(), 5).map((c) => c.startUserTimestamp)).toEqual([
+      1000, 2000, 3000, 4000, 5000,
+    ]);
+  });
+});

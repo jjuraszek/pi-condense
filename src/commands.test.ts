@@ -1,5 +1,5 @@
 import { describe, it, expect, mock } from "bun:test";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -371,6 +371,25 @@ describe("diagnostic counters on the status line", () => {
       "idle-cleanup-failed": 1,
     });
     expect(text).toBe("prune: ON \u00b7 diag u2/o1/b2/i1");
+  });
+});
+
+describe("warm batch gate and 60m idle default UI and docs", () => {
+  it("exposes minBatchChains=5 and idleCleanupMinutes=60 in /pruner settings and documents them in README.md and PRUNING.md", async () => {
+    const harness = setupPrunerCommand({ save: async () => {} });
+    await harness.run("settings");
+    const list = harness.overlay.children.find((child) => child instanceof SettingsList) as SettingsList;
+    list.selectItem("chainCompressionMinBatchChains");
+    const minBatchRendered = harness.overlay.render(400).join("\n");
+    expect(minBatchRendered.toLowerCase()).toContain("default 5");
+    list.selectItem("chainCompressionIdleCleanupMinutes");
+    const idleRendered = harness.overlay.render(400).join("\n");
+    expect(idleRendered).toContain("Currently 60 minutes.");
+
+    const readme = readFileSync(join(import.meta.dir, "..", "README.md"), "utf-8");
+    const pruning = readFileSync(join(import.meta.dir, "..", "PRUNING.md"), "utf-8");
+    expect(readme).toContain("minBatchChains");
+    expect(pruning).toContain("minBatchChains");
   });
 });
 

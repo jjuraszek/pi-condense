@@ -807,3 +807,17 @@ describe("idle cleanup", () => {
     }
   });
 });
+
+describe("idle cleanup 60m default bypasses warm gate", () => {
+  it("compresses 2 closed chains immediately after a 61-minute pause under default config", async () => {
+    const branch = closedChainBranch(Date.now() - 61 * 60_000, 2);
+    const harness = await boot(branch, true);
+    try {
+      await harness.submit("interactive");
+      expect(harness.appended.filter((entry) => entry.type === CUSTOM_TYPE_CHAIN)).toHaveLength(2);
+    } finally {
+      await harness.fire("session_shutdown");
+      harness.restore();
+    }
+  });
+});

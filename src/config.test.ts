@@ -332,3 +332,29 @@ describe("persistConfig (#15)", () => {
     expect(calls[0].message).toContain("undefined");
   });
 });
+
+describe("idleCleanupMinutes default 60", () => {
+  it("defaults missing idleCleanupMinutes to 60 while preserving persisted 180", async () => {
+    expect(DEFAULT_CONFIG.chainCompression.idleCleanupMinutes).toBe(60);
+    await writeContextPrune({});
+    expect((await loadConfig()).chainCompression.idleCleanupMinutes).toBe(60);
+    await writeContextPrune({ chainCompression: { idleCleanupMinutes: 180 } });
+    expect((await loadConfig()).chainCompression.idleCleanupMinutes).toBe(180);
+  });
+});
+
+describe("loadConfig minBatchChains normalization", () => {
+  it("defaults missing and invalid minBatchChains to 5 while preserving valid integers", async () => {
+    expect((DEFAULT_CONFIG.chainCompression as { minBatchChains?: number }).minBatchChains).toBe(5);
+    await writeContextPrune({});
+    expect(((await loadConfig()).chainCompression as { minBatchChains?: number }).minBatchChains).toBe(5);
+    for (const bad of [0, -1, 2.5, Number.NaN, Number.POSITIVE_INFINITY, null, "5"]) {
+      await writeContextPrune({ chainCompression: { minBatchChains: bad } });
+      expect(((await loadConfig()).chainCompression as { minBatchChains?: number }).minBatchChains).toBe(5);
+    }
+    for (const good of [1, 7]) {
+      await writeContextPrune({ chainCompression: { minBatchChains: good } });
+      expect(((await loadConfig()).chainCompression as { minBatchChains?: number }).minBatchChains).toBe(good);
+    }
+  });
+});
