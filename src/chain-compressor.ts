@@ -26,6 +26,31 @@ function chainMatchesGrace(chain: ChainRange, inGraceToolCallIds: Set<string>): 
   return false;
 }
 
+export function isFullyProtectedChain(
+  chain: Pick<ChainRange, "middleToolCallIds" | "protectedToolCallIds">,
+): boolean {
+  const protectedIds = new Set(chain.protectedToolCallIds ?? []);
+  return (
+    chain.middleToolCallIds.length > 0 &&
+    chain.middleToolCallIds.every((id) => protectedIds.has(id))
+  );
+}
+
+function structuralSkipFingerprint(
+  chain: ChainRange,
+  lookupKeys: string[],
+  hasCoverage: boolean,
+  hasIndex: boolean,
+): string {
+  return JSON.stringify([
+    chain.finalAssistantTimestamp,
+    lookupKeys,
+    chain.protectedToolCallIds ?? [],
+    hasCoverage,
+    hasIndex,
+  ]);
+}
+
 /**
  * Pure eligibility filter: given all detected chains, return the subset
  * that should be compressed — closed, not already compressed, and older
@@ -40,12 +65,18 @@ function chainMatchesGrace(chain: ChainRange, inGraceToolCallIds: Set<string>): 
  *   spanning one of these ids are deferred from compression, but the rolling-window
  *   boundary itself is computed BEFORE grace exclusion, so a grace-protected chain
  *   never shrinks the window buffer or shifts which other chains become eligible.
+ * @param minBatchChains Warm batch gate: when > 1, require at least this many
+ *   countable eligible chains before compressing any of them.
+ * @param isCountable Optional predicate filtering which eligible chains count
+ *   toward `minBatchChains` (e.g. excluding unwritable chains).
  */
 export function selectEligible(
   chains: ChainRange[],
   rollingWindow: number,
   alreadyCompressed: Set<number>,
   inGraceToolCallIds: Set<string> = new Set(),
+  minBatchChains = 1,
+  isCountable?: (chain: ChainRange) => boolean,
 ): ChainRange[] {
   const candidates = chains.filter(
     (c) =>
@@ -54,7 +85,12 @@ export function selectEligible(
       c.middleToolCallIds.length > 0,
   );
   const toCompress = candidates.slice(0, Math.max(0, candidates.length - rollingWindow));
-  return toCompress.filter((c) => !chainMatchesGrace(c, inGraceToolCallIds));
+  const eligible = toCompress.filter((c) => !chainMatchesGrace(c, inGraceToolCallIds));
+  if (minBatchChains > 1) {
+    const writableCount = isCountable ? eligible.filter(isCountable).length : eligible.length;
+    if (writableCount < minBatchChains) return [];
+  }
+  return eligible;
 }
 
 /**
@@ -100,6 +136,10 @@ export interface CompressEligibleDeps {
   literalSummary?: boolean;
   /** Once aborted, no further chain is issued or written; chains already written stand. */
   signal?: AbortSignal;
+  /** Branch-scoped cache of structural no-work skips (startUserTimestamp -> input fingerprint). */
+  structuralSkips?: Map<number, string>;
+  /** Called immediately after each chain entry is appended and registered so callers can account for a partial prefix if a later append throws. */
+  onEntryCommitted?: (entry: ChainCompressionEntry) => void;
   /** MUST be the same array chain detection ran on (see doc/specs/2026-08-14-uncovered-chain-deterministic-backfill.md). */
   messages: any[];
   diagnostics: Pick<DiagnosticSink, "report">;
@@ -196,6 +236,7 @@ export async function compressEligible(
   rollingWindow: number,
   deps: CompressEligibleDeps,
   inGraceToolCallIds: Set<string> = new Set(),
+  minBatchChains = 1,
 ): Promise<CompressEligibleResult> {
   const alreadyCompressedTimestamps = new Set(
     deps.indexer.getChainEntries().map((e) => e.startUserTimestamp),
@@ -210,7 +251,32 @@ export async function compressEligible(
     }
   }
 
-  const eligible = selectEligible(chains, rollingWindow, alreadyCompressedTimestamps, inGraceToolCallIds);
+  let cachedIndex: Map<string, ToolCallRecord> | undefined;
+  const isCountable = (chain: ChainRange): boolean => {
+    const index = (cachedIndex ??= deps.indexer.getIndex());
+    const lookupKeys = chain.middleOccurrenceKeys?.length ? chain.middleOccurrenceKeys : chain.middleToolCallIds;
+    const hasCoverage = deps.indexer.hasPerBatchSummaryCoveringAny(lookupKeys);
+    const hasIndex = lookupKeys.some((k) => index.has(k));
+    if (isFullyProtectedChain(chain) && !hasCoverage && !hasIndex) return false;
+    if (deps.structuralSkips) {
+      const remembered = deps.structuralSkips.get(chain.startUserTimestamp);
+      if (remembered !== undefined) {
+        const fp = structuralSkipFingerprint(chain, lookupKeys, hasCoverage, hasIndex);
+        if (remembered === fp) return false;
+        deps.structuralSkips.delete(chain.startUserTimestamp);
+      }
+    }
+    return true;
+  };
+
+  const eligible = selectEligible(
+    chains,
+    rollingWindow,
+    alreadyCompressedTimestamps,
+    inGraceToolCallIds,
+    minBatchChains,
+    isCountable,
+  );
 
   const compressedEntries: ChainCompressionEntry[] = [];
   for (const chain of eligible) {
@@ -246,10 +312,13 @@ export async function compressEligible(
       }
       const fresh = extractChainRecords(deps.messages, chain, (k) => index.has(k));
       if (fresh.length === 0 && indexed.length === 0) {
-        const protectedIds = new Set(chain.protectedToolCallIds ?? []);
-        const fullyProtected =
-          chain.middleToolCallIds.length > 0 && chain.middleToolCallIds.every((id) => protectedIds.has(id));
-        if (!fullyProtected) {
+        if (deps.structuralSkips) {
+          deps.structuralSkips.set(
+            chain.startUserTimestamp,
+            structuralSkipFingerprint(chain, lookupKeys, false, false),
+          );
+        }
+        if (!isFullyProtectedChain(chain)) {
           // Genuine span mismatch - nothing extractable, nothing durable.
           deps.diagnostics.report(
             "backfill-empty",
@@ -299,7 +368,9 @@ export async function compressEligible(
       };
       deps.appendEntry(CUSTOM_TYPE_CHAIN, entry);
       deps.indexer.registerChain(entry);
+      deps.structuralSkips?.delete(chain.startUserTimestamp);
       compressedEntries.push(entry);
+      deps.onEntryCommitted?.(entry);
       continue;
     }
 
@@ -337,7 +408,9 @@ export async function compressEligible(
 
     deps.appendEntry(CUSTOM_TYPE_CHAIN, entry);
     deps.indexer.registerChain(entry);
+    deps.structuralSkips?.delete(chain.startUserTimestamp);
     compressedEntries.push(entry);
+    deps.onEntryCommitted?.(entry);
   }
 
   return { compressedEntries, skipped };

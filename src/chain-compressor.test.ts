@@ -2,7 +2,13 @@ import { describe, expect, it, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { selectEligible, compressEligible, extractChainRecords, buildDeterministicBody } from "./chain-compressor.js";
+import {
+  selectEligible,
+  compressEligible,
+  extractChainRecords,
+  buildDeterministicBody,
+  isFullyProtectedChain,
+} from "./chain-compressor.js";
 import type { ChainCompressorIndexerDeps } from "./chain-compressor.js";
 import type { ChainRange, ChainCompressionEntry, ToolCallRecord } from "./types.js";
 import { CUSTOM_TYPE_CHAIN, CUSTOM_TYPE_INDEX, CUSTOM_TYPE_SUMMARY, DEFAULT_CONFIG, QUERY_TOOL_NAME } from "./types.js";
@@ -1057,19 +1063,281 @@ describe("compressEligible - idle retention through the real indexer, spill, and
 
 describe("selectEligible warm batch gate", () => {
   it("defers 4-7 closed tool-using chains under rollingWindow=3 and minBatchChains=5, then selects 5 oldest at 8", () => {
-    const select = selectEligible as (
-      chains: ChainRange[],
-      rollingWindow: number,
-      alreadyCompressed: Set<number>,
-      inGraceToolCallIds?: Set<string>,
-      minBatchChains?: number,
-    ) => ChainRange[];
     const chains = Array.from({ length: 8 }, (_, i) => closed((i + 1) * 1000));
     for (const count of [4, 5, 6, 7]) {
-      expect(select(chains.slice(0, count), 3, new Set(), new Set(), 5)).toEqual([]);
+      expect(selectEligible(chains.slice(0, count), 3, new Set(), new Set(), 5)).toEqual([]);
     }
-    expect(select(chains, 3, new Set(), new Set(), 5).map((c) => c.startUserTimestamp)).toEqual([
+    expect(selectEligible(chains, 3, new Set(), new Set(), 5).map((c) => c.startUserTimestamp)).toEqual([
       1000, 2000, 3000, 4000, 5000,
     ]);
+  });
+
+  it("drains >5 waiting chains together, honors custom minBatchChains including 1, and handles grace before counting", () => {
+    const chains = Array.from({ length: 10 }, (_, i) => closed((i + 1) * 1000));
+    // 10 chains with rollingWindow=3 -> 7 waiting chains compress together
+    expect(selectEligible(chains, 3, new Set(), new Set(), 5).map((c) => c.startUserTimestamp)).toEqual([
+      1000, 2000, 3000, 4000, 5000, 6000, 7000,
+    ]);
+    // Custom minBatchChains=1 restores per-flush cadence at 4 chains
+    expect(selectEligible(chains.slice(0, 4), 3, new Set(), new Set(), 1).map((c) => c.startUserTimestamp)).toEqual([
+      1000,
+    ]);
+    // Custom minBatchChains=3 triggers at 6 chains (3 waiting)
+    expect(selectEligible(chains.slice(0, 5), 3, new Set(), new Set(), 3)).toEqual([]);
+    expect(selectEligible(chains.slice(0, 6), 3, new Set(), new Set(), 3).map((c) => c.startUserTimestamp)).toEqual([
+      1000, 2000, 3000,
+    ]);
+    // Recovery grace removes graced chain before batch counting: 8 chains with 1 graced older chain -> only 4 waiting -> deferred
+    const graced = new Set(["tc-2000"]);
+    expect(selectEligible(chains.slice(0, 8), 3, new Set(), graced, 5)).toEqual([]);
+    // Once grace expires (or 9th chain closes), gate crosses and compresses non-graced waiting chains
+    expect(selectEligible(chains.slice(0, 9), 3, new Set(), graced, 5).map((c) => c.startUserTimestamp)).toEqual([
+      1000, 3000, 4000, 5000, 6000,
+    ]);
+  });
+
+  it("isFullyProtectedChain handles omitted protectedToolCallIds", () => {
+    expect(isFullyProtectedChain(closed(1000, ["tc-1"]))).toBe(false);
+    expect(isFullyProtectedChain({ ...closed(1000, ["tc-1"]), protectedToolCallIds: ["tc-1"] })).toBe(true);
+    expect(isFullyProtectedChain({ ...closed(1000, ["tc-1", "tc-2"]), protectedToolCallIds: ["tc-1"] })).toBe(false);
+  });
+
+  it("compressEligible preserves pre-collected already-compressed skipped records when warm gate defers", async () => {
+    const chains = Array.from({ length: 6 }, (_, i) => closed((i + 1) * 1000));
+    const appended: unknown[] = [];
+    const fuseCalls: string[] = [];
+    const result = await compressEligible(
+      chains,
+      3,
+      {
+        indexer: {
+          getChainEntries: () => [{ startUserTimestamp: 1000 } as ChainCompressionEntry],
+          hasPerBatchSummaryCoveringAny: () => true,
+          isDedupAlias: () => false,
+          getPerBatchSummariesForToolCallIds: () => ["s1", "s2"],
+          getToolRefsForToolCallIds: () => ["t1"],
+          registerChain: () => {},
+          getIndex: () => new Map(),
+          backfillChainRecords: async () => [],
+        },
+        blockRefs: { issue: () => "b1" },
+        appendEntry: (_t, d) => appended.push(d),
+        now: () => 9999,
+        fuseRange: async (s) => {
+          fuseCalls.push(s);
+          return "fused";
+        },
+        messages: [],
+        diagnostics: { report: () => {} },
+        backfill: { spillThreshold: 1_000_000, spillPreviewBytes: 2048, sessionDir: "/tmp", sessionId: "s1" },
+      },
+      new Set(),
+      5,
+    );
+    expect(result.compressedEntries).toEqual([]);
+    expect(result.skipped).toEqual([{ startUserTimestamp: 1000, reason: "already-compressed" }]);
+    expect(appended).toEqual([]);
+    expect(fuseCalls).toEqual([]);
+  });
+
+  it("excludes uncovered unindexed fully-protected chains from warm count, but counts protected chains with summary coverage or index records", async () => {
+    const protectedUncovered = (ts: number): ChainRange => ({
+      startUserTimestamp: ts,
+      finalAssistantTimestamp: ts + 100,
+      middleToolCallIds: [`p-${ts}`],
+      middleOccurrenceKeys: [`p-${ts}@${ts + 50}`],
+      protectedToolCallIds: [`p-${ts}`],
+    });
+    const normal = (ts: number): ChainRange => ({
+      startUserTimestamp: ts,
+      finalAssistantTimestamp: ts + 100,
+      middleToolCallIds: [`n-${ts}`],
+      middleOccurrenceKeys: [`n-${ts}@${ts + 50}`],
+      protectedToolCallIds: [],
+    });
+
+    const coveredKeys = new Set<string>(["n-5000@5050", "n-6000@6050", "n-7000@7050", "n-8000@8050"]);
+    const indexedMap = new Map<string, ToolCallRecord>();
+    const makeDeps = (appended: ChainCompressionEntry[]) => ({
+      indexer: {
+        getChainEntries: () => [],
+        hasPerBatchSummaryCoveringAny: (keys: string[]) => keys.some((k) => coveredKeys.has(k)),
+        isDedupAlias: () => false,
+        getPerBatchSummariesForToolCallIds: () => ["s1"],
+        getToolRefsForToolCallIds: () => ["t1"],
+        registerChain: () => {},
+        getIndex: () => indexedMap,
+        backfillChainRecords: async () => [],
+      },
+      blockRefs: { issue: (() => { let i = 0; return () => `b${++i}`; })() },
+      appendEntry: (_t: string, d: unknown) => appended.push(d as ChainCompressionEntry),
+      now: () => 9999,
+      messages: [],
+      diagnostics: { report: () => {} },
+      backfill: { spillThreshold: 1_000_000, spillPreviewBytes: 2048, sessionDir: "/tmp", sessionId: "s1" },
+    });
+
+    // 4 uncovered unindexed fully-protected chains + 1 normal chain beyond rollingWindow=3 -> writableCount=1 (<5) -> deferred
+    const chains = [
+      protectedUncovered(1000),
+      protectedUncovered(2000),
+      protectedUncovered(3000),
+      protectedUncovered(4000),
+      normal(5000),
+      normal(6000),
+      normal(7000),
+      normal(8000),
+    ];
+    const appended1: ChainCompressionEntry[] = [];
+    const r1 = await compressEligible(chains, 3, makeDeps(appended1), new Set(), 5);
+    expect(r1.compressedEntries).toEqual([]);
+    expect(appended1).toEqual([]);
+
+    // Now give 2 of the protected chains summary coverage and 2 index records (e.g. protection added after summarization/indexing)
+    coveredKeys.add("p-1000@1050");
+    coveredKeys.add("p-2000@2050");
+    indexedMap.set("p-3000@3050", {
+      toolCallId: "p-3000",
+      toolName: "read",
+      args: {},
+      resultText: "ok",
+      isError: false,
+      turnIndex: 1,
+      timestamp: 3050,
+      resultTimestamp: 3050,
+    });
+    indexedMap.set("p-4000@4050", {
+      toolCallId: "p-4000",
+      toolName: "read",
+      args: {},
+      resultText: "ok",
+      isError: false,
+      turnIndex: 2,
+      timestamp: 4050,
+      resultTimestamp: 4050,
+    });
+    const appended2: ChainCompressionEntry[] = [];
+    const r2 = await compressEligible(chains, 3, makeDeps(appended2), new Set(), 5);
+    expect(r2.compressedEntries.map((e) => e.startUserTimestamp)).toEqual([1000, 2000, 3000, 4000, 5000]);
+  });
+
+  it("remembers structural no-work skips per active branch, reconsiders when inputs change, and never blacklists transient errors or aborts", async () => {
+    const structuralSkips = new Map<number, string>();
+    const coveredKeys = new Set<string>(["tc-5000"]);
+    const registered: ChainCompressionEntry[] = [];
+    const makeDeps = (opts: {
+      messages?: any[];
+      backfillFail?: boolean;
+      abort?: boolean;
+    } = {}) => {
+      const controller = new AbortController();
+      if (opts.abort) controller.abort();
+      return {
+        indexer: {
+          getChainEntries: () => registered,
+          hasPerBatchSummaryCoveringAny: (keys: string[]) => keys.some((k) => coveredKeys.has(k)),
+          isDedupAlias: () => false,
+          getPerBatchSummariesForToolCallIds: () => ["s1"],
+          getToolRefsForToolCallIds: () => ["t1"],
+          registerChain: (e: ChainCompressionEntry) => registered.push(e),
+          getIndex: () => new Map<string, ToolCallRecord>(),
+          backfillChainRecords: async () => {
+            if (opts.backfillFail) throw new Error("disk error");
+            return [{ shortId: "t1", toolCallId: "tc-1", resultTimestamp: 1050 }];
+          },
+        },
+        blockRefs: { issue: (() => { let i = 0; return () => `b${++i}`; })() },
+        appendEntry: () => {},
+        now: () => 9999,
+        signal: controller.signal,
+        structuralSkips,
+        messages: opts.messages ?? [],
+        diagnostics: { report: () => {} },
+        backfill: { spillThreshold: 1_000_000, spillPreviewBytes: 2048, sessionDir: "/tmp", sessionId: "s1" },
+      };
+    };
+
+    // 4 unresolvable structural no-work chains (1000..4000) + 1 covered chain (5000) + 3 in rollingWindow (6000..8000)
+    const chains8 = Array.from({ length: 8 }, (_, i) => closed((i + 1) * 1000));
+    // First flush observes 5 initially-countable chains: 1000..4000 hit structural backfill-empty skip and are remembered; 5000 compresses.
+    const r1 = await compressEligible(chains8, 3, makeDeps(), new Set(), 5);
+    expect(r1.compressedEntries.map((e) => e.startUserTimestamp)).toEqual([5000]);
+    expect(r1.skipped.filter((s) => s.reason === "no-summary").map((s) => s.startUserTimestamp)).toEqual([
+      1000, 2000, 3000, 4000,
+    ]);
+    expect(structuralSkips.size).toBe(4);
+
+    // Next flush adds 1 new covered chain (9000): 1000..4000 are excluded by structuralSkips, so writableCount=1 (<5) -> no 1-chain rewrite!
+    coveredKeys.add("tc-6000");
+    const chains9 = [...chains8, closed(9000)];
+    const r2 = await compressEligible(chains9, 3, makeDeps(), new Set(), 5);
+    expect(r2.compressedEntries).toEqual([]);
+
+    // When coverage changes for 1000..4000, their fingerprints mismatch and they are reconsidered, crossing the 5-chain gate.
+    coveredKeys.add("tc-1000");
+    coveredKeys.add("tc-2000");
+    coveredKeys.add("tc-3000");
+    coveredKeys.add("tc-4000");
+    const r3 = await compressEligible(chains9, 3, makeDeps(), new Set(), 5);
+    expect(r3.compressedEntries.map((e) => e.startUserTimestamp)).toEqual([1000, 2000, 3000, 4000, 6000]);
+    expect(structuralSkips.size).toBe(0);
+
+    // Transient backfill I/O error and aborts must NOT record structuralSkips.
+    const transientSkips = new Map<number, string>();
+    const chainWithMsg = closed(20000, ["tc-20000"]);
+    const msgs = [
+      { role: "user", timestamp: 20000, content: [{ type: "text", text: "u" }] },
+      { role: "assistant", timestamp: 20010, content: [{ type: "toolCall", id: "tc-20000", name: "bash", input: {} }] },
+      { role: "toolResult", toolCallId: "tc-20000", toolName: "bash", timestamp: 20050, content: [{ type: "text", text: "out" }] },
+      { role: "assistant", timestamp: 20100, content: [{ type: "text", text: "done" }] },
+    ];
+    await compressEligible([chainWithMsg], 0, {
+      ...makeDeps({ messages: msgs, backfillFail: true }),
+      structuralSkips: transientSkips,
+    });
+    expect(transientSkips.size).toBe(0);
+
+    await compressEligible([chainWithMsg], 0, {
+      ...makeDeps({ messages: msgs, abort: true }),
+      structuralSkips: transientSkips,
+    });
+    expect(transientSkips.size).toBe(0);
+  });
+
+  it("reports already-committed prefix via onEntryCommitted when a later appendEntry throws", async () => {
+    const chains = Array.from({ length: 8 }, (_, i) => closed((i + 1) * 1000));
+    const committed: ChainCompressionEntry[] = [];
+    let calls = 0;
+    await expect(
+      compressEligible(
+        chains,
+        3,
+        {
+          indexer: {
+            getChainEntries: () => [],
+            hasPerBatchSummaryCoveringAny: () => true,
+            isDedupAlias: () => false,
+            getPerBatchSummariesForToolCallIds: () => ["s1"],
+            getToolRefsForToolCallIds: () => ["t1"],
+            registerChain: () => {},
+            getIndex: () => new Map(),
+            backfillChainRecords: async () => [],
+          },
+          blockRefs: { issue: (() => { let i = 0; return () => `b${++i}`; })() },
+          appendEntry: () => {
+            calls++;
+            if (calls === 2) throw new Error("disk full");
+          },
+          now: () => 9999,
+          onEntryCommitted: (e) => committed.push(e),
+          messages: [],
+          diagnostics: { report: () => {} },
+          backfill: { spillThreshold: 1_000_000, spillPreviewBytes: 2048, sessionDir: "/tmp", sessionId: "s1" },
+        },
+        new Set(),
+        5,
+      ),
+    ).rejects.toThrow("disk full");
+    expect(committed.map((e) => e.startUserTimestamp)).toEqual([1000]);
   });
 });

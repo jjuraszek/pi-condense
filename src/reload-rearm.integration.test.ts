@@ -224,6 +224,7 @@ function bootExtension(
   options: {
     chainCompressionEnabled?: boolean;
     rollingWindow?: number;
+    minBatchChains?: number | null;
     separatePiAppended?: boolean;
     piAppendEntry?: (push: (type: string, data?: unknown) => void) => (type: string, data?: unknown) => void;
     sessionAppendCustomEntry?: (push: (type: string, data?: unknown) => void) => (type: string, data?: unknown) => string;
@@ -253,6 +254,7 @@ function bootExtension(
     chainCompression: {
       enabled: options.chainCompressionEnabled ?? false,
       rollingWindow: options.rollingWindow ?? 3,
+      ...(options.minBatchChains === null ? {} : { minBatchChains: options.minBatchChains ?? 1 }),
       stripFinalAssistantThinking: true,
       fuseRangeSummary: true,
     },
@@ -2578,5 +2580,51 @@ describe("final flush after the run settles (#37)", () => {
     expect(fm.length).toBe(1);
     expect((fm[0].data as any).trigger).toBe("rearmed");
     expect((fm[0].data as any).outcome).toBe("summarized");
+  });
+});
+
+describe("warm chain batching provider independence", () => {
+  it("applies identical warm chain gating across Anthropic and non-Anthropic providers", async () => {
+    const models = [
+      { id: "claude-sonnet", provider: "anthropic", api: "anthropic-messages", promptCache: { short: 300, long: 3600 } },
+      { id: "gpt-5", provider: "openai", api: "openai-responses" },
+    ];
+    const results: Array<{ at7: number[]; at8: number[] }> = [];
+    const baseBranch8 = closedChainBranch(8);
+    // 4 messages per chain in closedChainBranch
+    const baseBranch7 = baseBranch8.slice(0, 7 * 4);
+
+    for (const model of models) {
+      const run7 = await boot({
+        chainCompressionEnabled: true,
+        minBatchChains: null,
+        branch: structuredClone(baseBranch7),
+      });
+      run7.ctx.model = model;
+      await run7.handlers.get("session_start")!({}, run7.ctx);
+      await run7.handlers.get("before_agent_start")!({ prompt: "next" }, run7.ctx);
+      const at7 = run7.appended
+        .filter((e) => e.type === "context-prune-chain")
+        .map((e) => (e.data as any).startUserTimestamp);
+
+      const run8 = await boot({
+        chainCompressionEnabled: true,
+        minBatchChains: null,
+        branch: structuredClone(baseBranch8),
+      });
+      run8.ctx.model = model;
+      await run8.handlers.get("session_start")!({}, run8.ctx);
+      await run8.handlers.get("before_agent_start")!({ prompt: "next" }, run8.ctx);
+      const at8 = run8.appended
+        .filter((e) => e.type === "context-prune-chain")
+        .map((e) => (e.data as any).startUserTimestamp);
+
+      results.push({ at7, at8 });
+    }
+
+    expect(results[0].at7).toEqual([]);
+    expect(results[1].at7).toEqual([]);
+    expect(results[0].at8).toHaveLength(5);
+    expect(results[1].at8).toEqual(results[0].at8);
   });
 });
