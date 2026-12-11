@@ -1,5 +1,5 @@
 import type { SummarizerStats, ExternalCostUpdate, LiveReclaim } from "./types.js";
-import { CUSTOM_TYPE_STATS, EXTERNAL_COST_CHANNEL, EXTERNAL_COST_SOURCE } from "./types.js";
+import { CUSTOM_TYPE_CHAIN, CUSTOM_TYPE_STATS, EXTERNAL_COST_CHANNEL, EXTERNAL_COST_SOURCE } from "./types.js";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 /**
@@ -112,24 +112,23 @@ export class StatsAccumulator {
     };
   }
 
-  /**
-   * Reconstruct stats from session history by scanning all custom entries
-   * with customType === CUSTOM_TYPE_STATS.
-   */
+  /** A flush can commit chains before an abort prevents its stats snapshot. */
   reconstructFromSession(ctx: ExtensionContext): void {
     this.reset();
     const branch = ctx.sessionManager.getBranch();
+    let chainCount = 0;
     for (const entry of branch) {
-      if (
-        entry.type === "custom" &&
-        (entry as any).customType === CUSTOM_TYPE_STATS
-      ) {
-        const data = (entry as any).data as SummarizerStats;
+      if (entry.type !== "custom") continue;
+      if (entry.customType === CUSTOM_TYPE_CHAIN) {
+        chainCount++;
+      } else if (entry.customType === CUSTOM_TYPE_STATS) {
+        const data = entry.data as SummarizerStats;
         if (data) {
           this.fromJSON(data);
         }
       }
     }
+    this.stats.chainsCompressed = Math.max(this.stats.chainsCompressed, chainCount);
     this.baseline = {
       totalInputTokens: this.stats.totalInputTokens,
       totalOutputTokens: this.stats.totalOutputTokens,

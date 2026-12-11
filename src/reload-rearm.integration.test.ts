@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { projectBranchMessages } from "./batch-capture.js";
+import { StatsAccumulator } from "./stats.js";
 import { supersededStub } from "./supersede.js";
 import { DEFAULT_CONFIG, SETTLED_FLUSH_DELAY_MS } from "./types.js";
 
@@ -3264,6 +3265,13 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
 
       // Chain 0 stands and unwritten chains 1..4 were not written.
       expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(1);
+
+      const restored = new StatsAccumulator();
+      branch.push(...appended
+        .filter(({ type }) => type === "context-prune-chain" || type === "context-prune-stats")
+        .map(({ type, data }) => ({ type: "custom", customType: type, data })));
+      restored.reconstructFromSession(ctx);
+      expect(restored.getStats().chainsCompressed).toBe(1);
 
       // On the next manual flush with no new chain added, only 4 waiting chains remain (< 5) -> still gated!
       streamImpl = () => okStream();
