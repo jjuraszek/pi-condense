@@ -7,6 +7,13 @@ Published to npm as [`pi-condense`](https://www.npmjs.com/package/pi-condense) (
 Pushing a `vX.Y.Z` tag triggers `.github/workflows/release.yml`, which runs the tests and
 publishes via OIDC trusted publishing. See `.agents/skills/release/SKILL.md`.
 
+## [Unreleased]
+
+### Changed
+
+- Warm chain compression now batches eligible closed chains behind `chainCompression.minBatchChains` (default `5`, configurable in `/pruner settings` with presets `1`, `3`, `5`, `10`, `20`), compressing accumulated chains beyond `rollingWindow` (default `3`) together in one flush instead of rewriting prompt history on every qualifying flush. Idle cleanup and `/pruner compact` bypass the warm gate; `/pruner now` honors it. (#48)
+- Default `chainCompression.idleCleanupMinutes` is lowered from `180` to `60`. An already saved `180` in `settings.json` stays in effect until changed in `/pruner settings` or removed from `settings.json`. (#48)
+
 ## [2.18.3] - 2026-12-08
 
 ### Changed

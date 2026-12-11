@@ -3,9 +3,9 @@
 base: 101f8912fc25a57d11fab85a4d9652e77630aaa1
 verification: bun test src/
 checks: commands
-iterations: 5
+iterations: 6
 allowance: 10
-returned: 6 | home | 72a8f288f25b112773b1dda110583d7c361a7457
+returned: 7 | home | a3d908d404280ec905318f2c6b69781b8f53445e
 
 | row | status | attempts | evidence |
 |---|---|---|---|
@@ -15,7 +15,7 @@ returned: 6 | home | 72a8f288f25b112773b1dda110583d7c361a7457
 | 4 | done | 0 | timeout -k 30 60 bun test src/reload-rearm.integration.test.ts -t "warm chain batching provider independence"; 1 pass, 0 fail; identical gating across Anthropic and OpenAI |
 | 5 | done | 1 | timeout -k 30 60 bun test src/idle-cleanup.integration.test.ts -t "idle cleanup 60m default bypasses warm gate"; 9 pass, 0 fail; full file 65 pass, 0 fail |
 | 6 | done | 1 | timeout -k 30 60 bun test src/reload-rearm.integration.test.ts -t "warm chain batching compatibility with existing pruning mechanisms"; 10 pass, 0 fail; full file 94 pass, 0 fail |
-| 7 | open | 0 | timeout -k 30 60 bun test src/commands.test.ts -t "warm batch gate and 60m idle default UI and docs"; 0 pass, 1 fail; Expected settings overlay to contain default 5 |
+| 7 | done | 1 | timeout -k 30 60 bun test src/commands.test.ts -t "warm batch gate and 60m idle default UI and docs"; 4 pass, 0 fail; full file 34 pass, 0 fail |
 
 ## Decisions
 row 0 done | seeded 5 rows, closed 0 on baseline | row 1
@@ -25,3 +25,4 @@ row 2 done | Added warm batch gating, writable-chain counting, structural skip c
 row 4 done | Verified warm chain gating has no provider-specific checks and produces identical compression across Anthropic and non-Anthropic models | Reuse warm chain batching provider independence fixture in src/reload-rearm.integration.test.ts
 row 5 done | Verified idle cleanup past 60m and manual /pruner compact bypass minBatchChains, updated legacy 60m fixtures, and added boot minBatchChains option | Reuse boot(..., { minBatchChains: null }) and controlled-clock idle/compact bypass fixtures in src/idle-cleanup.integration.test.ts
 row 6 done | Verified settled, auto-budget, delta, frontier-gap, and manual flushes shorten tool results while chains wait, plus supersede two-floor, protected reads, grace, partial-write, and abort behavior | Reuse warm chain batching compatibility fixtures in src/reload-rearm.integration.test.ts
+row 7 done | Added Warm chain batch row and 60m idle default descriptions to /pruner settings and updated HELP_TEXT, README.md, PRUNING.md, doc/configuration.md, and CHANGELOG.md | Reuse minBatchChains settings UI and doc checks in src/commands.test.ts

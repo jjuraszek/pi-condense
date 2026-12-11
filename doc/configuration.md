@@ -35,7 +35,8 @@ Settings live under the `contextPrune` key in `<agent-dir>/settings.json` (i.e. 
     "chainCompression": {
       "enabled": true,
       "rollingWindow": 3,
-      "idleCleanupMinutes": 180,
+      "minBatchChains": 5,
+      "idleCleanupMinutes": 60,
       "stripFinalAssistantThinking": true,
       "fuseRangeSummary": true
     }
@@ -68,8 +69,9 @@ Settings live under the `contextPrune` key in `<agent-dir>/settings.json` (i.e. 
 | `frontierGapThresholdTokens` | `number \| null` | `null` | Opt-in absolute-token flush trigger: force a flush at `turn_end` when the un-pruned tail past the prune frontier (`frontierGapTokens`) reaches this many tokens. Validated finite and `> 0`, floored to an integer; any invalid value including `0` resets to `null`. Config-file-only - no `/pruner settings` row. `null` = off. See [Frontier-gap flush trigger](#frontier-gap-flush-trigger) |
 | `maxImagesPerRequest` | `number \| null` | `null` | Request-validity guard: once an outgoing request carries more than N image blocks, the oldest are replaced with a text note, in steps of half of N so the prompt prefix (and the provider's prompt cache) changes only once per step; a long session then never exceeds a provider's per-request image limit. `null` uses the built-in limit for the current model's wire API (`anthropic-messages`: `100`, the documented Anthropic maximum; other APIs: no cap). A number overrides the built-in for every API - set it for a gateway with a stricter limit (one rejects more than `30`). Request-local: the session file keeps every image. Applies even when `enabled` is `false`. Validated finite and `>= 1`, floored to an integer; any other value resets to `null`. Config-file-only - no `/pruner settings` row |
 | `chainCompression.enabled` | `true` / `false` | `true` | Master toggle for chain-level range compression |
-| `chainCompression.rollingWindow` | positive integer | `3` | Keep this many most-recent closed chains raw; compress older ones |
-| `chainCompression.idleCleanupMinutes` | finite positive number (minutes) | `180` | With pruning and chain compression enabled in `agent-message` mode, compress eligible closed chains and replace their waiting superseded reads before the first request of a human prompt after a gap exceeding the greater of this threshold and the model's declared cache lifetime for the active tier. The newest assistant or `cache_warm` usage entry restarts the clock. Cleanup keeps existing summaries literal and adds no model call; the usual prompt-start flush runs first. Missing, invalid, or non-positive values load as `180`; positive fractions are kept. There is no separate off value. `/pruner settings` cycles `60`, `180`, `480`, `1440` beside the chain window. See [idle cleanup](../PRUNING.md#idle-cleanup). |
+| `chainCompression.rollingWindow` | positive integer | `3` | Keep this many most-recent closed chains raw; compress older ones once the warm batch gate is crossed |
+| `chainCompression.minBatchChains` | positive integer (`>= 1`) | `5` | Warm chain-compression gate (distinct from top-level `minBatchChars`, the per-batch raw tool-result character threshold, default `2000`): wait until at least this many writable eligible closed chains accumulate beyond `rollingWindow` before warm compression runs in a single flush. Missing or invalid values load as `5`; set `1` to restore per-flush warm compression. Idle cleanup and `/pruner compact` bypass this gate; `/pruner now` honors it. `/pruner settings` cycles `1`, `3`, `5`, `10`, `20` and preserves any saved non-preset positive integer in the cycle. See [PRUNING.md - Rolling window](../PRUNING.md#rolling-window). |
+| `chainCompression.idleCleanupMinutes` | finite positive number (minutes) | `60` | With pruning and chain compression enabled in `agent-message` mode, compress eligible closed chains (bypassing `rollingWindow` and `minBatchChains`) and replace their waiting superseded reads before the first request of a human prompt after a gap exceeding the greater of this threshold and the model's declared cache lifetime for the active tier. The newest assistant or `cache_warm` usage entry restarts the clock. Cleanup keeps existing summaries literal and adds no model call; the usual prompt-start flush runs first. Missing, invalid, or non-positive values load as `60`; positive fractions are kept. An already saved `180` in `settings.json` stays in effect until changed in `/pruner settings` or removed from `settings.json`. There is no separate off value. `/pruner settings` cycles `60`, `180`, `480`, `1440` beside the warm batch gate. See [idle cleanup](../PRUNING.md#idle-cleanup). |
 | `chainCompression.stripFinalAssistantThinking` | `true` / `false` | `true` | Strip thinking blocks from the kept final text-only assistant when compressing |
 | `chainCompression.fuseRangeSummary` | `true` / `false` | `true` | Fuse a compressed chain's per-batch summaries into one cohesive LLM summary (one extra summarizer call per multi-batch span); off keeps the per-batch concatenation |
 | `purgeErrors.enabled` | `true` / `false` | `true` | Shrink strings over 200 chars inside failed toolCall arguments after cooldown, keeping keys and types |
@@ -169,8 +171,8 @@ Both timers can be set to `0` to disable them independently.
 | `/pruner recovery-grace [n]` | Show or set the post-recovery verbatim grace window, in user-turn-groups (`0` disables) |
 | `/pruner dedup [on\|off\|status]` | Toggle pre-flush content-hash dedup |
 | `/pruner tree` | Foldable browser of pruned tool calls; `Ctrl-O` opens the full summary in an overlay |
-| `/pruner compact` | Retroactively compress every eligible closed chain (bypasses `rollingWindow`) |
-| `/pruner now` | Flush pending batches immediately with a multi-row progress widget above the input |
+| `/pruner compact` | Retroactively compress every eligible closed chain (bypasses `rollingWindow` and `minBatchChains`) |
+| `/pruner now` | Flush pending batches immediately with a multi-row progress widget above the input (warm chain compression still honors `minBatchChains`) |
 | `/pruner help` | Full help text |
 
 ## Tools surfaced to the LLM
