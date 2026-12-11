@@ -3015,6 +3015,30 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
     expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(6);
   });
 
+  it("counts the five committed chains once when their stats append fails", async () => {
+    let chainsWritten = 0;
+    let failedStatsAppend = false;
+    const { handlers, commands, ctx, notifications } = await boot({
+      chainCompressionEnabled: true,
+      minBatchChains: null,
+      branch: closedChainBranch(8),
+      piAppendEntry: (push) => (type, data) => {
+        if (type === "context-prune-stats" && chainsWritten === 5 && !failedStatsAppend) {
+          failedStatsAppend = true;
+          throw new Error("disk full after fifth chain");
+        }
+        push(type, data);
+        if (type === "context-prune-chain") chainsWritten++;
+      },
+    });
+    await handlers.get("session_start")!({}, ctx);
+    await commands.get("pruner")!("now", ctx);
+    expect(chainsWritten).toBe(5);
+    expect(failedStatsAppend).toBe(true);
+    await commands.get("pruner")!("stats", ctx);
+    expect(notifications.at(-1)).toMatch(/chains:\s+5 compressed/);
+  });
+
   it("accounts for committed prefix and advances chain-anchor floor once on partial append failure", async () => {
     const branch: any[] = [];
     const baseTs = Date.now() - 100_000;

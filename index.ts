@@ -695,6 +695,7 @@ export default function (pi: ExtensionAPI) {
       // Non-fatal: a failure here does not roll back the successful summarization.
       if (currentConfig.value.chainCompression.enabled) {
         const committedEntries: ChainCompressionEntry[] = [];
+        let compressionSucceeded = false;
         try {
           // branchMessages was unwrapped once above, gated on chainCompression.enabled.
           const detectionMessages = branchMessages!;
@@ -724,20 +725,12 @@ export default function (pi: ExtensionAPI) {
             inGrace,
             currentConfig.value.chainCompression.minBatchChains ?? DEFAULT_CONFIG.chainCompression.minBatchChains,
           );
-          if (committedEntries.length > 0) {
-            lowerFloor(supersede, earliestChainStart(committedEntries));
-            statsAccum.addChainsCompressed(committedEntries.length);
-            if (!signal.aborted) {
-              statsAccum.persist(pi);
-              emitExternalCost(pi, statsAccum);
-              safeNotify(
-                ctx,
-                `pruner: compressed ${committedEntries.length} chain${committedEntries.length === 1 ? "" : "s"} (${committedEntries.map((e) => e.blockId).join(", ")})`,
-                "info",
-              );
-            }
-          }
+          compressionSucceeded = true;
         } catch (err) {
+          if (!isStaleContextError(err)) {
+            safeNotify(ctx, `pruner: chain compression failed: ${errorMessage(err)}`, "warning");
+          }
+        } finally {
           if (committedEntries.length > 0) {
             lowerFloor(supersede, earliestChainStart(committedEntries));
             statsAccum.addChainsCompressed(committedEntries.length);
@@ -745,13 +738,19 @@ export default function (pi: ExtensionAPI) {
               try {
                 statsAccum.persist(pi);
                 emitExternalCost(pi, statsAccum);
-              } catch {
-                // Best-effort stats persistence after partial chain-compression failure.
+                if (compressionSucceeded) {
+                  safeNotify(
+                    ctx,
+                    `pruner: compressed ${committedEntries.length} chain${committedEntries.length === 1 ? "" : "s"} (${committedEntries.map((e) => e.blockId).join(", ")})`,
+                    "info",
+                  );
+                }
+              } catch (err) {
+                if (!isStaleContextError(err)) {
+                  safeNotify(ctx, `pruner: chain compression reporting failed: ${errorMessage(err)}`, "warning");
+                }
               }
             }
-          }
-          if (!isStaleContextError(err)) {
-            safeNotify(ctx, `pruner: chain compression failed: ${errorMessage(err)}`, "warning");
           }
         }
       }
