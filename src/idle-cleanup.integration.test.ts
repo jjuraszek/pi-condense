@@ -40,11 +40,26 @@ function closedChainBranch(endMs: number, count: number): any[] {
   return branch;
 }
 
-async function boot(branch: any[], hasUI: boolean, config: Record<string, unknown> = {}) {
+async function boot(
+  branch: any[],
+  hasUI: boolean,
+  config: Record<string, unknown> = {},
+  options: { minBatchChains?: number | null } = {},
+) {
   const agentDir = mkdtempSync(join(tmpdir(), "pi-condense-idle-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
-  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ contextPrune: { enabled: true, showPruneStatusLine: false, ...config } }));
+  const configChain = config.chainCompression as Record<string, unknown> | undefined;
+  const chainCompression = options.minBatchChains === null
+    ? configChain
+    : { minBatchChains: options.minBatchChains ?? 1, ...configChain };
+  const contextPrune: Record<string, unknown> = {
+    enabled: true,
+    showPruneStatusLine: false,
+    ...config,
+    ...(chainCompression ? { chainCompression } : {}),
+  };
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ contextPrune }));
 
   const handlers = new Map<string, (event: any, ctx: any) => any>();
   const commands = new Map<string, any>();
@@ -360,10 +375,10 @@ describe("idle cleanup", () => {
   });
 
   it.each([
-    { promptCache: undefined, age: 60, compressed: 0 },
-    { promptCache: undefined, age: 240, compressed: 3 },
-    { promptCache: { short: 300 }, age: 60, compressed: 0 },
-    { promptCache: { short: 300 }, age: 240, compressed: 3 },
+    { promptCache: undefined, age: 59, compressed: 0 },
+    { promptCache: undefined, age: 61, compressed: 3 },
+    { promptCache: { short: 300 }, age: 59, compressed: 0 },
+    { promptCache: { short: 300 }, age: 61, compressed: 3 },
   ])("a model without a declared lifetime uses the threshold (%j)", async ({ promptCache, age, compressed }) => {
     const harness = await boot(closedChainBranch(Date.now() - age * 60_000, 3), false);
     const previousRetention = process.env.PI_CACHE_RETENTION;
@@ -424,10 +439,10 @@ describe("idle cleanup", () => {
   });
 
   it.each([
-    { hasUI: true, kind: "cache_warm", warmAge: 60, compressed: 0 },
-    { hasUI: false, kind: "cache_warm", warmAge: 60, compressed: 0 },
-    { hasUI: false, kind: "cache_warm", warmAge: 240, compressed: 3 },
-    { hasUI: false, kind: "other", warmAge: 60, compressed: 3 },
+    { hasUI: true, kind: "cache_warm", warmAge: 59, compressed: 0 },
+    { hasUI: false, kind: "cache_warm", warmAge: 59, compressed: 0 },
+    { hasUI: false, kind: "cache_warm", warmAge: 61, compressed: 3 },
+    { hasUI: false, kind: "other", warmAge: 59, compressed: 3 },
   ])("a cache-warm entry restarts the clock (%j)", async ({ hasUI, kind, warmAge, compressed }) => {
     const now = Date.now();
     const branch = closedChainBranch(now - 300 * 60_000, 3);
@@ -709,7 +724,7 @@ describe("idle cleanup", () => {
   });
 
   it.each([true, false])("does nothing below the threshold (hasUI=%s)", async (hasUI) => {
-    const branch = closedChainBranch(Date.now() - 60 * 60_000, 3);
+    const branch = closedChainBranch(Date.now() - 59 * 60_000, 3);
     const harness = await boot(branch, hasUI);
     try {
       const messages = [
@@ -803,6 +818,118 @@ describe("idle cleanup", () => {
       expect(harness.appended.filter((entry) => entry.type === CUSTOM_TYPE_CHAIN)).toHaveLength(3);
     } finally {
       await harness.fire("session_shutdown");
+      harness.restore();
+    }
+  });
+});
+
+describe("idle cleanup 60m default bypasses warm gate", () => {
+  it.each([
+    { label: "59m pause", elapsedMs: 59 * 60_000, expected: 0 },
+    { label: "exact 60m pause", elapsedMs: 60 * 60_000, expected: 0 },
+    { label: "60m + 1ms pause", elapsedMs: 60 * 60_000 + 1, expected: 2 },
+    { label: "61m pause", elapsedMs: 61 * 60_000, expected: 2 },
+  ])("controlled clock enforces strict 60m boundary and bypasses default minBatchChains ($label)", async ({ elapsedMs, expected }) => {
+    const fixedNow = 1_750_000_000_000;
+    const nowSpy = spyOn(Date, "now").mockReturnValue(fixedNow);
+    const branch = closedChainBranch(fixedNow - elapsedMs, 2);
+    const harness = await boot(branch, true, {}, { minBatchChains: null });
+    try {
+      await harness.submit("interactive");
+      expect(harness.appended.filter((entry) => entry.type === CUSTOM_TYPE_CHAIN)).toHaveLength(expected);
+      expectNoOrphanToolResults(await harness.request());
+    } finally {
+      await harness.fire("session_shutdown");
+      nowSpy.mockRestore();
+      harness.restore();
+    }
+  });
+
+  it("honors explicit 180m override at 120m and longer declared cache lifetime under unpinned default config", async () => {
+    const fixedNow = 1_750_000_000_000;
+    const nowSpy = spyOn(Date, "now").mockReturnValue(fixedNow);
+    const previousRetention = process.env.PI_CACHE_RETENTION;
+    try {
+      const overrideBranch = closedChainBranch(fixedNow - 120 * 60_000, 2);
+      const overrideHarness = await boot(
+        overrideBranch,
+        true,
+        { chainCompression: { idleCleanupMinutes: 180 } },
+        { minBatchChains: null },
+      );
+      try {
+        await overrideHarness.submit("interactive");
+        expect(overrideHarness.appended.filter((entry) => entry.type === CUSTOM_TYPE_CHAIN)).toHaveLength(0);
+      } finally {
+        await overrideHarness.fire("session_shutdown");
+        overrideHarness.restore();
+      }
+
+      process.env.PI_CACHE_RETENTION = "long";
+      const ttlSkipBranch = closedChainBranch(fixedNow - 90 * 60_000, 2);
+      const ttlSkipHarness = await boot(ttlSkipBranch, false, {}, { minBatchChains: null });
+      try {
+        ttlSkipHarness.ctx.model = { id: "fixture", provider: "fixture", api: "anthropic-messages", promptCache: { long: 7200 } };
+        await ttlSkipHarness.submit("interactive");
+        expect(ttlSkipHarness.appended.filter((entry) => entry.type === CUSTOM_TYPE_CHAIN)).toHaveLength(0);
+      } finally {
+        await ttlSkipHarness.fire("session_shutdown");
+        ttlSkipHarness.restore();
+      }
+
+      const ttlFireBranch = closedChainBranch(fixedNow - 121 * 60_000, 2);
+      const ttlFireHarness = await boot(ttlFireBranch, false, {}, { minBatchChains: null });
+      try {
+        ttlFireHarness.ctx.model = { id: "fixture", provider: "fixture", api: "anthropic-messages", promptCache: { long: 7200 } };
+        await ttlFireHarness.submit("interactive");
+        expect(ttlFireHarness.appended.filter((entry) => entry.type === CUSTOM_TYPE_CHAIN)).toHaveLength(2);
+      } finally {
+        await ttlFireHarness.fire("session_shutdown");
+        ttlFireHarness.restore();
+      }
+    } finally {
+      if (previousRetention === undefined) delete process.env.PI_CACHE_RETENTION;
+      else process.env.PI_CACHE_RETENTION = previousRetention;
+      nowSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    { label: "enabled: false", config: { enabled: false } },
+    { label: "chainCompression.enabled: false", config: { chainCompression: { enabled: false } } },
+    { label: "pruneOn: on-demand", config: { pruneOn: "on-demand" } },
+  ])("respects disable switch ($label) past 61m under unpinned default config", async ({ config }) => {
+    const fixedNow = 1_750_000_000_000;
+    const nowSpy = spyOn(Date, "now").mockReturnValue(fixedNow);
+    const branch = closedChainBranch(fixedNow - 61 * 60_000, 2);
+    const harness = await boot(branch, true, config, { minBatchChains: null });
+    try {
+      await harness.submit("interactive");
+      expect(harness.appended.filter((entry) => entry.type === CUSTOM_TYPE_CHAIN)).toHaveLength(0);
+    } finally {
+      await harness.fire("session_shutdown");
+      nowSpy.mockRestore();
+      harness.restore();
+    }
+  });
+
+  it("manual /pruner compact bypasses default minBatchChains immediately without an idle pause", async () => {
+    const fixedNow = 1_750_000_000_000;
+    const nowSpy = spyOn(Date, "now").mockReturnValue(fixedNow);
+    const branch = closedChainBranch(fixedNow - 10_000, 2);
+    const harness = await boot(branch, true, {}, { minBatchChains: null });
+    try {
+      await harness.compact();
+      const compressed = harness.appended.filter((entry) => entry.type === CUSTOM_TYPE_CHAIN);
+      expect(compressed).toHaveLength(2);
+      expect(compressed.map((entry) => entry.data.startUserTimestamp)).toEqual([
+        branch[0].message.timestamp,
+        branch[4].message.timestamp,
+      ]);
+      expectNoOrphanToolResults(await harness.request());
+    } finally {
+      await harness.fire("session_shutdown");
+      nowSpy.mockRestore();
       harness.restore();
     }
   });

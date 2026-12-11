@@ -76,6 +76,9 @@ describe("idle pause clock", () => {
   });
 
   it.each([
+    { threshold: 60, lifetime: 120 },
+    { threshold: 60, lifetime: 30 },
+    { threshold: 60, lifetime: 60 },
     { threshold: 180, lifetime: 1440 },
     { threshold: 180, lifetime: 30 },
     { threshold: 180, lifetime: 180 },

@@ -18,6 +18,7 @@ import {
   SUMMARIZER_MAX_TIMEOUT_PRESETS,
   AUTO_BUDGET_PRESETS,
   ROLLING_WINDOW_PRESETS,
+  MIN_BATCH_CHAINS_PRESETS,
   PURGE_COOLDOWN_PRESETS,
   PURGE_MIN_ARG_PRESETS,
   DEFAULT_CONFIG,
@@ -260,8 +261,23 @@ function protectedPathsDescription(config: ContextPruneConfig): string {
   return `Glob patterns match a tool call's \`args.path\` and reads recorded in a result's \`nestedCalls\`, including reads made inside codemode scripts. Matching outputs bypass summarization. An incomplete nested-call record is kept verbatim regardless of this setting. Set to 'none' to disable path matching only. Currently: ${protectedToolsDisplay(config.protectedPaths)}. Edit via \`/pruner protected-paths\` (interactive) or \`/pruner protected-paths <comma-separated globs>\`. Default protects skill files and per-repo gauntlet files: ${protectedToolsDisplay(DEFAULT_CONFIG.protectedPaths)}`;
 }
 
+function chainCompressionEnabledDescription(config: ContextPruneConfig): string {
+  const minBatch = config.chainCompression.minBatchChains ?? DEFAULT_CONFIG.chainCompression.minBatchChains;
+  return `Range-compress closed chains beyond the rolling window (K=${config.chainCompression.rollingWindow}) once ${minBatch} eligible chains wait (or immediately on idle cleanup / /pruner compact). Drops middle assistant turns + tool results, injects a synthetic summary. Currently ${config.chainCompression.enabled ? "ON" : "OFF"}.`;
+}
+
+function chainCompressionRollingWindowDescription(config: ContextPruneConfig): string {
+  const minBatch = config.chainCompression.minBatchChains ?? DEFAULT_CONFIG.chainCompression.minBatchChains;
+  return `Keep the K most-recently-closed chains raw; older eligible chains wait for the warm batch gate (minBatchChains=${minBatch}) unless compressed by idle cleanup or /pruner compact. Currently ${config.chainCompression.rollingWindow}.`;
+}
+
+function minBatchChainsDescription(config: ContextPruneConfig): string {
+  const current = config.chainCompression.minBatchChains ?? DEFAULT_CONFIG.chainCompression.minBatchChains;
+  return `Warm chain-compression gate: wait until at least this many eligible closed chains accumulate beyond the rolling window before warm compression runs (default ${DEFAULT_CONFIG.chainCompression.minBatchChains}). Idle cleanup and /pruner compact bypass this gate; /pruner now honors it. Currently ${current}.`;
+}
+
 function idleCleanupDescription(config: ContextPruneConfig): string {
-  return `In agent-message mode, clean up closed chains and superseded reads before the first human prompt after this many idle minutes reaches the model. No new summaries are generated. Currently ${config.chainCompression.idleCleanupMinutes} minutes.`;
+  return `In agent-message mode, clean up closed chains and superseded reads before the first human prompt after this many idle minutes reaches the model (default ${DEFAULT_CONFIG.chainCompression.idleCleanupMinutes}). No new summaries are generated. Currently ${config.chainCompression.idleCleanupMinutes} minutes.`;
 }
 
 const HELP_TEXT = `pruner — automatically summarizes tool-call outputs to keep context lean.
@@ -284,7 +300,7 @@ Usage:
   /pruner batching agent-message           One summary per user→final-agent-message span (merges all turns in a span)
   /pruner stats                            Show cumulative summarizer token/cost stats
   /pruner tree                             Browse pruned tool calls in a foldable tree (Ctrl-O opens selected summary)
-  /pruner now                              Flush pending tool calls immediately (shows live footer progress)
+  /pruner now                              Flush pending tool calls immediately (shows live footer progress; warm chain compression honors minBatchChains)
   /pruner protected-tools                  Interactively edit the never-pruned tool allowlist
   /pruner protected-tools <names>          Set the allowlist (comma- or space-separated; 'none' clears)
   /pruner protected-paths                  Interactively edit the never-pruned path globs
@@ -293,7 +309,7 @@ Usage:
   /pruner min-batch-chars <n>              Set the threshold (non-negative integer; 0 disables)
   /pruner recovery-grace                   Show the current recovery grace window (user-turn-groups)
   /pruner recovery-grace <n>               Set the window (non-negative integer; 0 disables)
-  /pruner compact                          Retroactively compress all closed chains (ignores rollingWindow; force-compresses every eligible chain)
+  /pruner compact                          Retroactively compress all closed chains (bypasses rollingWindow and minBatchChains; force-compresses every eligible chain)
   /pruner dedup                            Show the current pre-flush content-hash dedup state
   /pruner dedup on|off                     Enable or disable content-hash dedup
   /pruner help                             Show this help
@@ -649,7 +665,7 @@ export function registerCommands(
               label: "Chain compression",
               values: ["true", "false"],
               currentValue: String(config.chainCompression.enabled),
-              description: `Range-compress closed chains beyond the rolling window (K=${config.chainCompression.rollingWindow}). Drops middle assistant turns + tool results, injects a synthetic summary. Currently ${config.chainCompression.enabled ? "ON" : "OFF"}.`,
+              description: chainCompressionEnabledDescription(config),
             },
             {
               id: "chainCompressionRollingWindow",
@@ -660,8 +676,26 @@ export function registerCommands(
               currentValue: ROLLING_WINDOW_PRESETS.some((p) => p.value === String(config.chainCompression.rollingWindow))
                 ? String(config.chainCompression.rollingWindow)
                 : ROLLING_WINDOW_PRESETS[2].value,
-              description: `Keep the K most-recently-closed chains raw; compress older ones. Currently ${config.chainCompression.rollingWindow}.`,
+              description: chainCompressionRollingWindowDescription(config),
             },
+            (() => {
+              const raw = config.chainCompression.minBatchChains;
+              const current = typeof raw === "number" && Number.isInteger(raw) && raw >= 1
+                ? raw
+                : DEFAULT_CONFIG.chainCompression.minBatchChains ?? 5;
+              const currentStr = String(current);
+              const presetValues = MIN_BATCH_CHAINS_PRESETS.map((p) => p.value);
+              const values = presetValues.includes(currentStr)
+                ? presetValues
+                : [...presetValues, currentStr];
+              return {
+                id: "chainCompressionMinBatchChains",
+                label: "Warm chain batch",
+                values,
+                currentValue: currentStr,
+                description: minBatchChainsDescription(config),
+              };
+            })(),
             {
               id: "chainCompressionIdleCleanupMinutes",
               label: "Idle cleanup (minutes)",
@@ -811,12 +845,32 @@ export function registerCommands(
               }
             } else if (id === "chainCompressionEnabled") {
               newConfig.chainCompression = { ...newConfig.chainCompression, enabled: newValue === "true" };
+              const enabledItem = items.find((item) => item.id === "chainCompressionEnabled");
+              if (enabledItem) enabledItem.description = chainCompressionEnabledDescription(newConfig);
             } else if (id === "chainCompressionRollingWindow") {
               const parsed = Number.parseInt(newValue, 10);
               newConfig.chainCompression = {
                 ...newConfig.chainCompression,
                 rollingWindow: Number.isFinite(parsed) && parsed >= 1 ? parsed : DEFAULT_CONFIG.chainCompression.rollingWindow,
               };
+              const enabledItem = items.find((item) => item.id === "chainCompressionEnabled");
+              if (enabledItem) enabledItem.description = chainCompressionEnabledDescription(newConfig);
+              const windowItem = items.find((item) => item.id === "chainCompressionRollingWindow");
+              if (windowItem) windowItem.description = chainCompressionRollingWindowDescription(newConfig);
+            } else if (id === "chainCompressionMinBatchChains") {
+              const parsed = Number.parseInt(newValue, 10);
+              newConfig.chainCompression = {
+                ...newConfig.chainCompression,
+                minBatchChains: Number.isInteger(parsed) && parsed >= 1
+                  ? parsed
+                  : DEFAULT_CONFIG.chainCompression.minBatchChains,
+              };
+              const minBatchItem = items.find((item) => item.id === "chainCompressionMinBatchChains");
+              if (minBatchItem) minBatchItem.description = minBatchChainsDescription(newConfig);
+              const enabledItem = items.find((item) => item.id === "chainCompressionEnabled");
+              if (enabledItem) enabledItem.description = chainCompressionEnabledDescription(newConfig);
+              const windowItem = items.find((item) => item.id === "chainCompressionRollingWindow");
+              if (windowItem) windowItem.description = chainCompressionRollingWindowDescription(newConfig);
             } else if (id === "chainCompressionIdleCleanupMinutes") {
               newConfig.chainCompression = { ...newConfig.chainCompression, idleCleanupMinutes: Number(newValue) };
               const idleItem = items.find((item) => item.id === "chainCompressionIdleCleanupMinutes");

@@ -989,17 +989,19 @@ Any other outcome - zero or multiple matches on either boundary, `finalAssistant
 
 ### Rolling window
 
-`chainCompression.rollingWindow` (default `3`) controls how many recently-closed chains stay raw. Once the (K+1)-th chain closes, the oldest chain beyond the window is compressed.
+`chainCompression.rollingWindow` (default `3`) controls how many recently-closed chains stay raw, and `chainCompression.minBatchChains` (default `5`) sets the warm batch gate for eligible chains older than that window.
 
-- With K=3: the three most-recently-closed chains stay as-is; the fourth triggers compression of the oldest. Exactly K closed chains are kept raw (the open/live chain is never counted).
-- `/pruner compact` bypasses the window and compresses every eligible chain immediately (retroactive).
-- [Idle cleanup](#idle-cleanup) also bypasses the window, including the newest three chains, before the first request of a human-submitted prompt after a long pause. Unlike `/pruner compact`, it never fuses summaries.
+- With defaults (`rollingWindow: 3`, `minBatchChains: 5`): the three most-recently-closed chains stay raw (the open/live chain is never counted), and eligible older chains accumulate while 1-4 writable chains wait (turns 4-7 stay chain-uncompressed while per-batch tool-result shortening continues). The first qualifying warm flush observing 8 closed tool-using chains crosses the gate and compresses the 5 oldest eligible chains together in one flush while keeping the newest 3 raw. If more than `minBatchChains` writable chains wait (for example after reload or lowering the threshold), all waiting eligible chains compress together in that flush. Set `minBatchChains: 1` to restore per-flush warm compression.
+- **Writable-chain counting:** uncovered, unindexed fully-protected chains and unchanged structural no-work skips (`backfill-empty` or unresolvable ranges) are excluded from the waiting count so repeated no-work skips cannot collapse the batch gate back into 1-chain rewrites. Protected chains with existing summary coverage or index records still count and compress. Warm gating is provider-agnostic and uses no provider-specific cache-breakpoint heuristics.
+- `/pruner now` honors `minBatchChains` during warm flushes.
+- `/pruner compact` bypasses both `rollingWindow` and `minBatchChains` and compresses every eligible closed chain immediately (retroactive).
+- [Idle cleanup](#idle-cleanup) also bypasses both `rollingWindow` and `minBatchChains`, including the newest three chains, before the first request of a human-submitted prompt after a long pause. Unlike `/pruner compact`, it never fuses summaries.
 
 **Sessions without a UI.** pi-condense treats `ctx.hasUI === false` sessions (`pi -p`, `--mode json`, an SDK host with no UI context) as single-prompt and arms no final flush when their run settles: a single-prompt print child has no later call to read the pruned context. A multi-message print run or headless SDK host flushes the previous run's pending work at `before_agent_start` of each later prompt, and can add the `turn_end` budget/delta/frontier-gap triggers (`autoBudgetThreshold`, `budgetTurnDelta`, `frontierGapThresholdTokens`) to prune mid-run. Both flush points run after pi has persisted the run's final assistant message, so `getBranch()` already closes the newest chain and the window is exactly K.
 
 ### Idle cleanup
 
-With pruning and chain compression enabled in `agent-message` mode, an interactive or RPC prompt after more than `chainCompression.idleCleanupMinutes` (default `180`, or 3 hours) triggers cleanup before that run's first request. Equality does not trigger it. Extension-started runs and pauses inside an ongoing run do not trigger it. There is no separate off value: disabling pruning or chain compression, or using `pruneOn: on-demand`, disables idle cleanup. [Configuration](doc/configuration.md) lists the setting and presets.
+With pruning and chain compression enabled in `agent-message` mode, an interactive or RPC prompt after more than `chainCompression.idleCleanupMinutes` (default `60`, or 1 hour) triggers cleanup before that run's first request. Equality does not trigger it. Extension-started runs and pauses inside an ongoing run do not trigger it. There is no separate off value: disabling pruning or chain compression, or using `pruneOn: on-demand`, disables idle cleanup. [Configuration](doc/configuration.md) lists the setting and presets.
 
 **Pause clock.** The clock restarts at the newest assistant message or `usage` entry with `kind: "cache_warm"` on the active branch, using the entry's ISO `timestamp`, not the assistant message's numeric timestamp. Error and aborted assistant replies count too. No refresh entry, or a newest refresh in the future, means no cleanup. Reading persisted entries covers a closed-and-reopened session and follows the selected branch after navigation; no separate timer is persisted.
 
@@ -1032,11 +1034,12 @@ For rolling-window and manual compression, `chainCompression.fuseRangeSummary` (
 - **Gate:** only spans with >= 2 distinct per-batch summaries are fused (nothing to fuse otherwise); single-summary spans use that summary directly.
 - **Non-fatal:** if the fusion call fails or returns empty, the entry stores no `rangeSummaryText` and the renderer falls back to the per-batch concatenation — the chain still compresses.
 - **Cost:** one extra summarizer call per multi-batch span, charged to the same summarizer model and folded into the usage stats (`rangesSummarized` counter). Set `fuseRangeSummary: false` to keep the zero-LLM concatenation.
-- **Recovery:** unchanged — the span's tool outputs stay in `context-prune-index` and are recoverable via `context_tree_query`; the raw span text stays in the session JSONL.
+- **Sequential multi-chain batching and abort:** across a multi-chain warm batch, `fuseRangeSummary` calls run sequentially under the existing per-call timeout limits (`summarizerIdleTimeoutMs` / `summarizerMaxTimeoutMs`). A prompt submitted while a triggering batch flush is running awaits that single in-flight flush. If aborted mid-batch (or if a later entry append throws), already-written chains stand and are accounted for in stats and supersede-floor updates, while unwritten chains remain uncompressed and face the warm gate again.
+- **Recovery:** unchanged - the span's tool outputs stay in `context-prune-index` and are recoverable via `context_tree_query`; the raw span text stays in the session JSONL.
 
 ### Cache impact
 
-Each new chain compression invalidates the prefix cache from the affected chain's opening user message onward. The rolling window groups automatic rewrites at chain closure; idle cleanup instead compresses recent finished turns when the pause indicates a cold cache, so the first return request re-caches less text. An undeclared cache lifetime longer than the threshold can still cause a warm-prefix rewrite.
+Each new chain compression invalidates the prefix cache from the affected chain's opening user message onward. The rolling window plus warm batch gate (`minBatchChains`, default `5`) amortizes those rewrites by compressing multiple accumulated chains in one flush instead of rewriting history on every turn beyond `rollingWindow`; idle cleanup (default `60` minutes) compresses finished turns when a pause indicates a cold cache, so the first return request re-caches less text. An undeclared cache lifetime longer than the threshold can still cause a warm-prefix rewrite.
 
 ### Recovery
 

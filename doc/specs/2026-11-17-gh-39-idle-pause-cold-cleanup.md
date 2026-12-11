@@ -1,5 +1,6 @@
 # Idle cleanup: the first prompt after a long pause compresses every finished turn before the context is re-cached
 
+> **Superseded by:** [doc/specs/2026-12-11-gh-48-batch-warm-chain-compression.md](./2026-12-11-gh-48-batch-warm-chain-compression.md) - Setting (default and fallback 180, overlay placement beside rollingWindow), Acceptance criteria (default 3-hour threshold), Errors and edge cases (invalid fallback 180)
 **Goal:** When a user prompt is submitted more than an idle threshold (default 180 minutes) after the last cache-refreshing request, pi-condense compresses every closed chain with the existing chain compression (no summary fusing) and replaces the superseded reads waiting inside those chains before that run's first request, so the cold re-cache pays for a smaller context; user messages, final answers, batch summaries, and protected outputs stay word for word.
 **Amend-grant:** every later spec amendment in this flow (corrected facts, paths, verification lines, and scope, acceptance-criteria, or public-contract edits alike) applies without asking; only a redraw (changed problem statement, component added, removed, or re-bounded) still stops for you, and the grant never stands in for a spec approval.
 **Engine:** loop

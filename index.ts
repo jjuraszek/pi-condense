@@ -28,6 +28,7 @@ import { registerQueryTool } from "./src/query-tool.js";
 import { registerCommands, setPruneStatusWidget } from "./src/commands.js";
 import { formatSummaryToolCallRefs, makeSummaryDetails, substituteInlineRefs } from "./src/summary-refs.js";
 import type {
+  ChainCompressionEntry,
   ContextPruneConfig,
   CapturedBatch,
   PruneFrontier,
@@ -91,6 +92,11 @@ export default function (pi: ExtensionAPI) {
   // Newest-protected-read-wins state (spec 2026-09-07). In-memory only: on
   // session_start / session_tree the cold floor re-activates everything.
   const supersede = createSupersedeState();
+
+  // Branch-scoped structural no-work skip cache for warm chain-compression
+  // batch counting (startUserTimestamp -> input fingerprint). Reset on
+  // session_start / session_tree.
+  const structuralSkips = new Map<number, string>();
 
   // Pending batches — accumulated until the prune trigger fires
   const pendingBatches: CapturedBatch[] = [];
@@ -688,12 +694,14 @@ export default function (pi: ExtensionAPI) {
       // Runs after the per-batch summarization so summaryBodies are up to date.
       // Non-fatal: a failure here does not roll back the successful summarization.
       if (currentConfig.value.chainCompression.enabled) {
+        const committedEntries: ChainCompressionEntry[] = [];
+        let compressionSucceeded = false;
         try {
           // branchMessages was unwrapped once above, gated on chainCompression.enabled.
           const detectionMessages = branchMessages!;
           const chains = detectChains(detectionMessages, protectionPredicate);
           const inGrace = inGraceRecoveryToolCallIds(branchMessages!, currentConfig.value.recoveryGraceTurns);
-          const { compressedEntries } = await compressEligible(
+          await compressEligible(
             chains,
             currentConfig.value.chainCompression.rollingWindow,
             {
@@ -705,6 +713,8 @@ export default function (pi: ExtensionAPI) {
               signal,
               messages: detectionMessages,
               diagnostics,
+              structuralSkips,
+              onEntryCommitted: (entry) => committedEntries.push(entry),
               backfill: {
                 spillThreshold: currentConfig.value.spillThreshold,
                 spillPreviewBytes: currentConfig.value.spillPreviewBytes,
@@ -713,23 +723,34 @@ export default function (pi: ExtensionAPI) {
               },
             },
             inGrace,
+            currentConfig.value.chainCompression.minBatchChains ?? DEFAULT_CONFIG.chainCompression.minBatchChains,
           );
-          if (compressedEntries.length > 0) {
-            lowerFloor(supersede, earliestChainStart(compressedEntries));
-            statsAccum.addChainsCompressed(compressedEntries.length);
-            if (!signal.aborted) {
-              statsAccum.persist(pi);
-              emitExternalCost(pi, statsAccum);
-              safeNotify(
-                ctx,
-                `pruner: compressed ${compressedEntries.length} chain${compressedEntries.length === 1 ? "" : "s"} (${compressedEntries.map((e) => e.blockId).join(", ")})`,
-                "info",
-              );
-            }
-          }
+          compressionSucceeded = true;
         } catch (err) {
           if (!isStaleContextError(err)) {
             safeNotify(ctx, `pruner: chain compression failed: ${errorMessage(err)}`, "warning");
+          }
+        } finally {
+          if (committedEntries.length > 0) {
+            lowerFloor(supersede, earliestChainStart(committedEntries));
+            statsAccum.addChainsCompressed(committedEntries.length);
+            if (!signal.aborted) {
+              try {
+                statsAccum.persist(pi);
+                emitExternalCost(pi, statsAccum);
+                if (compressionSucceeded) {
+                  safeNotify(
+                    ctx,
+                    `pruner: compressed ${committedEntries.length} chain${committedEntries.length === 1 ? "" : "s"} (${committedEntries.map((e) => e.blockId).join(", ")})`,
+                    "info",
+                  );
+                }
+              } catch (err) {
+                if (!isStaleContextError(err)) {
+                  safeNotify(ctx, `pruner: chain compression reporting failed: ${errorMessage(err)}`, "warning");
+                }
+              }
+            }
           }
         }
       }
@@ -844,6 +865,7 @@ export default function (pi: ExtensionAPI) {
     diagnostics.reset();
     supersede.activated.clear();
     supersede.floor = 0;
+    structuralSkips.clear();
 
     // Rebuild prune frontier from persisted session entries
     frontier.reconstructFromSession(ctx);
@@ -882,6 +904,7 @@ export default function (pi: ExtensionAPI) {
     diagnostics.reset();
     supersede.activated.clear();
     supersede.floor = 0;
+    structuralSkips.clear();
     frontier.reconstructFromSession(ctx);
     // Pending batches belong to the old branch — discard them
     pendingBatches.length = 0;
@@ -1223,27 +1246,45 @@ export default function (pi: ExtensionAPI) {
     const branchMessages = projectBranchMessages(ctx.sessionManager.getBranch());
     const chains = detectChains(branchMessages, protectionPredicate);
     const inGrace = inGraceRecoveryToolCallIds(branchMessages, currentConfig.value.recoveryGraceTurns);
-    const result = await compressEligible(
-      chains,
-      0, // effectiveK=0: compress every closed chain not already compressed
-      {
-        indexer,
-        blockRefs,
-        appendEntry: (type: string, data: unknown) => pi.appendEntry(type, data),
-        now: () => Date.now(),
-        fuseRange: idle ? undefined : makeFuseRange(ctx),
-        literalSummary: idle,
-        messages: branchMessages,
-        diagnostics,
-        backfill: {
-          spillThreshold: currentConfig.value.spillThreshold,
-          spillPreviewBytes: currentConfig.value.spillPreviewBytes,
-          sessionDir: ctx.sessionManager.getSessionDir(),
-          sessionId: ctx.sessionManager.getSessionId(),
+    const committedEntries: ChainCompressionEntry[] = [];
+    let result: Awaited<ReturnType<typeof compressEligible>>;
+    try {
+      result = await compressEligible(
+        chains,
+        0, // effectiveK=0: compress every closed chain not already compressed
+        {
+          indexer,
+          blockRefs,
+          appendEntry: (type: string, data: unknown) => pi.appendEntry(type, data),
+          now: () => Date.now(),
+          fuseRange: idle ? undefined : makeFuseRange(ctx),
+          literalSummary: idle,
+          messages: branchMessages,
+          diagnostics,
+          structuralSkips,
+          onEntryCommitted: (entry) => committedEntries.push(entry),
+          backfill: {
+            spillThreshold: currentConfig.value.spillThreshold,
+            spillPreviewBytes: currentConfig.value.spillPreviewBytes,
+            sessionDir: ctx.sessionManager.getSessionDir(),
+            sessionId: ctx.sessionManager.getSessionId(),
+          },
         },
-      },
-      inGrace,
-    );
+        inGrace,
+      );
+    } catch (err) {
+      if (committedEntries.length > 0) {
+        if (!idle) lowerFloor(supersede, earliestChainStart(committedEntries));
+        statsAccum.addChainsCompressed(committedEntries.length);
+        try {
+          statsAccum.persist(pi);
+          emitExternalCost(pi, statsAccum);
+        } catch {
+          // Best-effort stats persistence after partial chain-compression failure.
+        }
+      }
+      throw err;
+    }
     if (result.compressedEntries.length > 0) {
       if (!idle) lowerFloor(supersede, earliestChainStart(result.compressedEntries));
       statsAccum.addChainsCompressed(result.compressedEntries.length);

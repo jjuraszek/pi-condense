@@ -1,5 +1,5 @@
 import { describe, it, expect, mock } from "bun:test";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -124,7 +124,7 @@ describe("/pruner settings descriptions", () => {
     }
   });
 
-  it("cycles and saves all four idle thresholds beside the chain window", async () => {
+  it("cycles and saves all four idle thresholds beside the warm chain batch gate", async () => {
     const saved: ContextPruneConfig[] = [];
     const harness = setupPrunerCommand({ save: async (config) => { saved.push(structuredClone(config)); } });
     const initial = structuredClone(harness.currentConfig.value);
@@ -132,14 +132,18 @@ describe("/pruner settings descriptions", () => {
     const list = harness.overlay.children.find((child) => child instanceof SettingsList) as SettingsList;
     list.selectItem("chainCompressionIdleCleanupMinutes");
     const rendered = harness.overlay.render(400).join("\n");
-    expect(rendered.indexOf("Chain window (K)")).toBeLessThan(rendered.indexOf("Idle cleanup (minutes)"));
+    expect(rendered.indexOf("Chain window (K)")).toBeLessThan(rendered.indexOf("Warm chain batch"));
+    expect(rendered.indexOf("Warm chain batch")).toBeLessThan(rendered.indexOf("Idle cleanup (minutes)"));
     expect(rendered.indexOf("Idle cleanup (minutes)")).toBeLessThan(rendered.indexOf("Strip final thinking"));
-    expect(rendered).toContain("Currently 180 minutes.");
+    expect(rendered).toContain("default 60");
+    expect(rendered).toContain("Currently 60 minutes.");
 
-    const cycle = [480, 1440, 60, 180];
+    const cycle = [180, 480, 1440, 60];
     for (const minutes of cycle) {
       harness.overlay.handleInput(" ");
-      expect(harness.overlay.render(400).join("\n")).toContain(`Currently ${minutes} minutes.`);
+      const after = harness.overlay.render(400).join("\n");
+      expect(after).toContain("default 60");
+      expect(after).toContain(`Currently ${minutes} minutes.`);
     }
     expect(saved).toEqual(cycle.map((idleCleanupMinutes) => ({
       ...initial, chainCompression: { ...initial.chainCompression, idleCleanupMinutes },
@@ -371,6 +375,95 @@ describe("diagnostic counters on the status line", () => {
       "idle-cleanup-failed": 1,
     });
     expect(text).toBe("prune: ON \u00b7 diag u2/o1/b2/i1");
+  });
+});
+
+describe("warm batch gate and 60m idle default UI and docs", () => {
+  it("exposes minBatchChains=5 and idleCleanupMinutes=60 in /pruner settings and documents them in README.md, PRUNING.md, doc/configuration.md, and CHANGELOG.md", async () => {
+    const harness = setupPrunerCommand({ save: async () => {} });
+    await harness.run("settings");
+    const list = harness.overlay.children.find((child) => child instanceof SettingsList) as SettingsList;
+    list.selectItem("chainCompressionMinBatchChains");
+    const minBatchRendered = harness.overlay.render(400).join("\n");
+    expect(minBatchRendered).toContain("Warm chain batch");
+    expect(minBatchRendered.toLowerCase()).toContain("default 5");
+    expect(minBatchRendered).toContain("Currently 5.");
+
+    list.selectItem("chainCompressionIdleCleanupMinutes");
+    const idleRendered = harness.overlay.render(400).join("\n");
+    expect(idleRendered.toLowerCase()).toContain("default 60");
+    expect(idleRendered).toContain("Currently 60 minutes.");
+
+    const readme = readFileSync(join(import.meta.dir, "..", "README.md"), "utf-8");
+    const pruning = readFileSync(join(import.meta.dir, "..", "PRUNING.md"), "utf-8");
+    const configDoc = readFileSync(join(import.meta.dir, "..", "doc", "configuration.md"), "utf-8");
+    const changelog = readFileSync(join(import.meta.dir, "..", "CHANGELOG.md"), "utf-8");
+    expect(readme).toContain("chainCompression.minBatchChains");
+    expect(readme).toContain("| `chainCompression.idleCleanupMinutes` | `60` |");
+    expect(readme).toContain("already saved `180`");
+    expect(pruning).toContain("chainCompression.minBatchChains");
+    expect(pruning).toContain("default `60`");
+    expect(configDoc).toContain("`chainCompression.minBatchChains`");
+    expect(configDoc).toContain('"minBatchChains": 5');
+    expect(configDoc).toContain('"idleCleanupMinutes": 60');
+    expect(configDoc).toContain("minBatchChars");
+    expect(changelog).toContain("minBatchChains");
+    expect(changelog).toContain("idleCleanupMinutes");
+  });
+
+  it("cycles minBatchChains presets (1, 3, 5, 10, 20), refreshes descriptions onChange, and persists selection", async () => {
+    const saved: ContextPruneConfig[] = [];
+    const harness = setupPrunerCommand({ save: async (config) => { saved.push(structuredClone(config)); } });
+    const initial = structuredClone(harness.currentConfig.value);
+    await harness.run("settings");
+    const list = harness.overlay.children.find((child) => child instanceof SettingsList) as SettingsList;
+    list.selectItem("chainCompressionMinBatchChains");
+
+    const cycle = [10, 20, 1, 3, 5];
+    for (const minBatchChains of cycle) {
+      harness.overlay.handleInput(" ");
+      const rendered = harness.overlay.render(400).join("\n");
+      expect(rendered.toLowerCase()).toContain("default 5");
+      expect(rendered).toContain(`Currently ${minBatchChains}.`);
+    }
+    expect(saved).toEqual(cycle.map((minBatchChains) => ({
+      ...initial, chainCompression: { ...initial.chainCompression, minBatchChains },
+    })));
+    expect(harness.currentConfig.value).toEqual(saved.at(-1));
+  });
+
+  it("appends non-preset positive integers to minBatchChains values and cycles cleanly without silent reset", async () => {
+    const saved: ContextPruneConfig[] = [];
+    const harness = setupPrunerCommand({ save: async (config) => { saved.push(structuredClone(config)); } });
+    harness.currentConfig.value = {
+      ...harness.currentConfig.value,
+      chainCompression: { ...harness.currentConfig.value.chainCompression, minBatchChains: 7 },
+    };
+    await harness.run("settings");
+    const list = harness.overlay.children.find((child) => child instanceof SettingsList) as SettingsList;
+    list.selectItem("chainCompressionMinBatchChains");
+    const initialRendered = harness.overlay.render(400).join("\n");
+    expect(initialRendered).toContain("Warm chain batch");
+    expect(initialRendered).toContain("Currently 7.");
+    expect(saved).toEqual([]);
+
+    // Cycling from appended custom value 7 wraps to preset 1, then through 3, 5, 10, 20, and back to 7.
+    const expectedCycle = [1, 3, 5, 10, 20, 7];
+    for (const expected of expectedCycle) {
+      harness.overlay.handleInput(" ");
+      expect(harness.overlay.render(400).join("\n")).toContain(`Currently ${expected}.`);
+    }
+    expect(saved.map((c) => c.chainCompression.minBatchChains)).toEqual(expectedCycle);
+  });
+
+  it("documents /pruner compact bypassing rollingWindow and minBatchChains and /pruner now honoring minBatchChains in HELP_TEXT", async () => {
+    const harness = setupPrunerCommand({ save: async () => {} });
+    await harness.run("help");
+    const help = harness.notifications[0]?.message ?? "";
+    expect(help).toContain("/pruner compact");
+    expect(help).toContain("bypasses rollingWindow and minBatchChains");
+    expect(help).toContain("/pruner now");
+    expect(help).toContain("honors minBatchChains");
   });
 });
 

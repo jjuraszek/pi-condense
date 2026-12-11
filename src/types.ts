@@ -198,6 +198,19 @@ export const ROLLING_WINDOW_PRESETS: { value: string; label: string }[] = [
 ];
 
 /**
+ * Cycling preset values for the `chainCompression.minBatchChains` setting.
+ * Stored as strings because SettingsList cycles string values; converted to
+ * number when applied.
+ */
+export const MIN_BATCH_CHAINS_PRESETS: { value: string; label: string }[] = [
+  { value: "1", label: "1" },
+  { value: "3", label: "3" },
+  { value: "5", label: "5 (default)" },
+  { value: "10", label: "10" },
+  { value: "20", label: "20" },
+];
+
+/**
  * Cycling preset values for the `minBatchChars` setting in the SettingsList.
  * Stored as strings because SettingsList cycles string values; converted to
  * number when applied. `"0"` is the disabled sentinel.
@@ -559,7 +572,9 @@ export interface ChainCompressionConfig {
   enabled: boolean;
   /** Number of most-recently-closed chains to keep raw (not compressed). Default 3. */
   rollingWindow: number;
-  /** Compress closed chains on the first human prompt after this many idle minutes. Default 180. */
+  /** Minimum waiting eligible closed chains beyond rollingWindow before warm compression runs. Default 5. */
+  minBatchChains?: number;
+  /** Compress closed chains on the first human prompt after this many idle minutes. Default 60. */
   idleCleanupMinutes: number;
   /** Strip thinking blocks from the kept final text-only assistant. Default true. */
   stripFinalAssistantThinking: boolean;
@@ -597,7 +612,8 @@ export const DEFAULT_CONFIG: ContextPruneConfig = {
   chainCompression: {
     enabled: true,
     rollingWindow: 3,
-    idleCleanupMinutes: 180,
+    minBatchChains: 5,
+    idleCleanupMinutes: 60,
     stripFinalAssistantThinking: true,
     fuseRangeSummary: true,
   },
