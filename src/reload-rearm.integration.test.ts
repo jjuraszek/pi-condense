@@ -2628,3 +2628,623 @@ describe("warm chain batching provider independence", () => {
     expect(results[1].at8).toEqual(results[0].at8);
   });
 });
+
+describe("warm chain batching compatibility with existing pruning mechanisms", () => {
+  const PROTECTED_PATH = "/x/skills/a/SKILL.md";
+  const PROTECTED_PATH_B = "/x/skills/b/SKILL.md";
+  const PROTECTED_GLOB = "**/skills/**/*.md";
+
+  let previousStream: typeof streamImpl;
+  beforeEach(() => {
+    previousStream = streamImpl;
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+    streamImpl = previousStream;
+  });
+
+  function makeClosedChain(
+    index: number,
+    startTs: number,
+    opts: { toolName?: string; args?: Record<string, unknown>; text?: string } = {},
+  ) {
+    const id = `tc-${index}`;
+    const toolName = opts.toolName ?? "read";
+    const text = opts.text ?? "x".repeat(400);
+    const user = {
+      type: "message",
+      message: { role: "user", content: [{ type: "text", text: `do task ${index}` }], timestamp: startTs },
+    };
+    const assistant = {
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id, name: toolName, arguments: opts.args ?? {} }],
+        timestamp: startTs + 500,
+      },
+    };
+    const result = {
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: id,
+        toolName,
+        content: [{ type: "text", text }],
+        timestamp: startTs + 1000,
+      },
+    };
+    const closing = {
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: `done ${index}` }], timestamp: startTs + 1500 },
+    };
+    return { entries: [user, assistant, result, closing], assistant, result, startTs, id };
+  }
+
+  async function renderContext(branch: any[], handlers: Map<string, any>, ctx: any): Promise<any[]> {
+    const rawMessages = branch.filter((e) => e.type === "message").map((e) => e.message);
+    const res = await handlers.get("context")!({ messages: rawMessages }, ctx);
+    return res?.messages ?? rawMessages;
+  }
+
+  function toolResultText(messages: any[], toolCallId: string): string | undefined {
+    const m = messages.find((msg: any) => msg.role === "toolResult" && msg.toolCallId === toolCallId);
+    if (!m) return undefined;
+    return Array.isArray(m.content) ? m.content.map((c: any) => c.text).join("\n") : String(m.content);
+  }
+
+  function nextFlushDone(appended: AppendedEntry[]): Promise<void> {
+    return new Promise((resolve) => {
+      const push = appended.push;
+      appended.push = (...entries: AppendedEntry[]) => {
+        const length = push.apply(appended, entries);
+        if (entries.some((e) => e.type === "context-prune-flush-metrics")) {
+          appended.push = push;
+          resolve();
+        }
+        return length;
+      };
+    });
+  }
+
+  it.each(["auto-budget", "delta", "frontier-gap", "settled", "manual-now"] as const)(
+    "%s flush shortens recent tool results while 4-7 chains wait and compresses 5 older chains at 8",
+    async (trigger) => {
+      if (trigger === "settled") jest.useFakeTimers();
+
+      const branch: any[] = [];
+      const baseTs = Date.now() - 100_000;
+      for (let i = 0; i < 6; i++) {
+        branch.push(...makeClosedChain(i, baseTs + i * 3000).entries);
+      }
+
+      const opts: Parameters<typeof bootExtension>[0] = {
+        chainCompressionEnabled: true,
+        minBatchChains: null,
+        branch,
+        autoBudgetThreshold: trigger === "auto-budget" ? 0.5 : null,
+        budgetTurnDelta: trigger === "delta" ? 0.1 : null,
+        frontierGapThresholdTokens: trigger === "frontier-gap" ? 50 : null,
+        pruneOn: trigger === "manual-now" ? "on-demand" : "agent-message",
+      };
+
+      const { handlers, commands, ctx, appended } = await boot(opts);
+      ctx.hasUI = true;
+      let ratio = trigger === "auto-budget" ? 0.6 : 0.1;
+      ctx.getContextUsage = () => ({ tokens: Math.round(ratio * 1_000_000), contextWindow: 1_000_000 });
+
+      await handlers.get("session_start")!({}, ctx);
+
+      if (trigger === "delta") {
+        // Seed previousFraction with a quiet turn so the next jump triggers delta flush.
+        const seedChain = makeClosedChain(5, baseTs + 5 * 3000);
+        await handlers.get("turn_end")!(
+          { message: seedChain.assistant.message, toolResults: [seedChain.result.message], turnIndex: 5 },
+          ctx,
+        );
+        ratio = 0.25;
+      }
+
+      const triggerFlushForChain = async (chainIndex: number) => {
+        const chain = makeClosedChain(chainIndex, baseTs + chainIndex * 3000);
+        branch.push(...chain.entries);
+        if (trigger === "manual-now") {
+          await commands.get("pruner")!("now", ctx);
+          return chain;
+        }
+        if (trigger === "settled") {
+          await handlers.get("turn_end")!(
+            { message: chain.assistant.message, toolResults: [chain.result.message], turnIndex: chainIndex },
+            ctx,
+          );
+          const done = nextFlushDone(appended);
+          await handlers.get("agent_settled")!({ type: "agent_settled", aborted: false }, ctx);
+          jest.advanceTimersByTime(SETTLED_FLUSH_DELAY_MS);
+          await done;
+          return chain;
+        }
+        await handlers.get("turn_end")!(
+          { message: chain.assistant.message, toolResults: [chain.result.message], turnIndex: chainIndex },
+          ctx,
+        );
+        return chain;
+      };
+
+      // 7th closed chain: below default minBatchChains=5 (only 4 beyond rollingWindow=3).
+      // Per-batch shortening must still run and stub recent tool results without warm chain compression.
+      const chain6 = await triggerFlushForChain(6);
+      expect(appended.filter((e) => e.type === "context-prune-index").length).toBeGreaterThan(0);
+      expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(0);
+      const renderedAt7 = await renderContext(branch, handlers, ctx);
+      expect(toolResultText(renderedAt7, chain6.id)).not.toBe("x".repeat(400));
+
+      // 8th closed chain: 5 waiting chains cross default minBatchChains=5 -> compress 5 oldest, keep newest 3 raw.
+      if (trigger === "delta") ratio = 0.4;
+      await triggerFlushForChain(7);
+      const chainEntries = appended.filter((e) => e.type === "context-prune-chain");
+      expect(chainEntries).toHaveLength(5);
+      expect(chainEntries.map((e) => (e.data as any).startUserTimestamp)).toEqual([
+        baseTs + 0 * 3000,
+        baseTs + 1 * 3000,
+        baseTs + 2 * 3000,
+        baseTs + 3 * 3000,
+        baseTs + 4 * 3000,
+      ]);
+    },
+  );
+
+  it("/pruner compact bypasses minBatchChains immediately", async () => {
+    const branch = closedChainBranch(4);
+    const { handlers, commands, ctx, appended } = await boot({
+      chainCompressionEnabled: true,
+      minBatchChains: null,
+      branch,
+      autoBudgetThreshold: null,
+      budgetTurnDelta: null,
+    });
+    await handlers.get("session_start")!({}, ctx);
+    await commands.get("pruner")!("now", ctx);
+    expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(0);
+
+    await commands.get("pruner")!("compact", ctx);
+    expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(4);
+  });
+
+  it("preserves superseded protected-read two-floor behavior while eligible chains wait", async () => {
+    const branch: any[] = [];
+    const baseTs = Date.now() - 100_000;
+
+    // Chain 0: contains an older protected read of PROTECTED_PATH plus an unprotected bash call.
+    branch.push(
+      { type: "message", message: { role: "user", content: [{ type: "text", text: "task 0" }], timestamp: baseTs } },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "r-old-1", name: "read", arguments: { path: PROTECTED_PATH } },
+            { type: "toolCall", id: "b-0", name: "bash", arguments: {} },
+          ],
+          timestamp: baseTs + 200,
+        },
+      },
+      {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "r-old-1",
+          toolName: "read",
+          content: [{ type: "text", text: "old-skill-v1" }],
+          timestamp: baseTs + 500,
+        },
+      },
+      {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "b-0",
+          toolName: "bash",
+          content: [{ type: "text", text: "b".repeat(400) }],
+          timestamp: baseTs + 800,
+        },
+      },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "done 0" }], timestamp: baseTs + 1000 } },
+    );
+    // Chains 1..5: normal closed chains.
+    for (let i = 1; i <= 5; i++) {
+      branch.push(...makeClosedChain(i, baseTs + i * 3000, { toolName: "bash" }).entries);
+    }
+
+    const { handlers, ctx, appended } = await boot({
+      chainCompressionEnabled: true,
+      minBatchChains: null,
+      protectedPaths: [PROTECTED_GLOB],
+      branch,
+      autoBudgetThreshold: 0.5,
+    });
+    await handlers.get("session_start")!({}, ctx);
+    // Prime: consume session_start floor=0 while only one occurrence of PROTECTED_PATH exists.
+    await renderContext(branch, handlers, ctx);
+
+    // Chain 6 (7th closed chain): bash call precedes r-mid-1 (covered by per-batch floor),
+    // followed by r-mid-2 (supersedes r-mid-1) and r-old-2 (supersedes r-old-1 whose timestamp precedes the per-batch floor).
+    const t6 = baseTs + 6 * 3000;
+    const b6Assistant = {
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "b-6", name: "bash", arguments: {} },
+          { type: "toolCall", id: "r-mid-1", name: "read", arguments: { path: PROTECTED_PATH_B } },
+          { type: "toolCall", id: "r-mid-2", name: "read", arguments: { path: PROTECTED_PATH_B } },
+          { type: "toolCall", id: "r-old-2", name: "read", arguments: { path: PROTECTED_PATH } },
+        ],
+        timestamp: t6 + 200,
+      },
+    };
+    const b6Result = {
+      type: "message",
+      message: { role: "toolResult", toolCallId: "b-6", toolName: "bash", content: [{ type: "text", text: "b".repeat(400) }], timestamp: t6 + 400 },
+    };
+    const rMid1 = {
+      type: "message",
+      message: { role: "toolResult", toolCallId: "r-mid-1", toolName: "read", content: [{ type: "text", text: "mid-skill-v1" }], timestamp: t6 + 600 },
+    };
+    const rMid2 = {
+      type: "message",
+      message: { role: "toolResult", toolCallId: "r-mid-2", toolName: "read", content: [{ type: "text", text: "mid-skill-v2" }], timestamp: t6 + 800 },
+    };
+    const rOld2 = {
+      type: "message",
+      message: { role: "toolResult", toolCallId: "r-old-2", toolName: "read", content: [{ type: "text", text: "old-skill-v2" }], timestamp: t6 + 900 },
+    };
+    branch.push(
+      { type: "message", message: { role: "user", content: [{ type: "text", text: "task 6" }], timestamp: t6 } },
+      b6Assistant,
+      b6Result,
+      rMid1,
+      rMid2,
+      rOld2,
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "done 6" }], timestamp: t6 + 1000 } },
+    );
+    await handlers.get("turn_end")!(
+      {
+        message: b6Assistant.message,
+        toolResults: [b6Result.message, rMid1.message, rMid2.message, rOld2.message],
+        turnIndex: 6,
+      },
+      ctx,
+    );
+
+    // Below warm gate: 0 chains compressed.
+    expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(0);
+    const renderedAt7 = await renderContext(branch, handlers, ctx);
+    // Per-batch floor covered r-mid-1 -> stubbed; r-mid-2 stays verbatim.
+    expect(toolResultText(renderedAt7, "r-mid-1")).toBe(supersededStub(PROTECTED_PATH_B));
+    expect(toolResultText(renderedAt7, "r-mid-2")).toBe("mid-skill-v2");
+    // Older r-old-1 predates the per-batch floor -> stays verbatim until chain-anchor floor lowers!
+    expect(toolResultText(renderedAt7, "r-old-1")).toBe("old-skill-v1");
+    expect(toolResultText(renderedAt7, "r-old-2")).toBe("old-skill-v2");
+
+    // 8th closed chain crosses minBatchChains=5 -> chain 0 compresses and lowers chain-anchor floor to baseTs.
+    const chain7 = makeClosedChain(7, baseTs + 7 * 3000, { toolName: "bash" });
+    branch.push(...chain7.entries);
+    await handlers.get("turn_end")!(
+      { message: chain7.assistant.message, toolResults: [chain7.result.message], turnIndex: 7 },
+      ctx,
+    );
+    expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(5);
+
+    const renderedAt8 = await renderContext(branch, handlers, ctx);
+    const serialized = JSON.stringify(renderedAt8);
+    expect(serialized).toContain(supersededStub(PROTECTED_PATH));
+    expect(serialized).not.toContain("old-skill-v1");
+    expect(toolResultText(renderedAt8, "r-old-2")).toBe("old-skill-v2");
+  });
+
+  it("preserves protected reads and recovery grace turns while eligible chains wait", async () => {
+    const branch: any[] = [];
+    const baseTs = Date.now() - 100_000;
+
+    // 8 closed chains:
+    // - chain 0: protected read (stays verbatim, uncovered/unindexed if alone, so give it an unprotected sibling or test protected-only)
+    // - chain 4 (5th chain, UTG=5 out of 8 -> age=3 <= default recoveryGraceTurns=3): context_tree_query recovery result!
+    for (let i = 0; i < 8; i++) {
+      if (i === 4) {
+        branch.push(
+          ...makeClosedChain(i, baseTs + i * 3000, {
+            toolName: "context_tree_query",
+            text: "recovered-original-payload-" + "r".repeat(300),
+          }).entries,
+        );
+      } else if (i === 7) {
+        // Newest chain includes a protected read alongside an unprotected bash call.
+        const t = baseTs + i * 3000;
+        branch.push(
+          { type: "message", message: { role: "user", content: [{ type: "text", text: `task ${i}` }], timestamp: t } },
+          {
+            type: "message",
+            message: {
+              role: "assistant",
+              content: [
+                { type: "toolCall", id: "prot-latest", name: "read", arguments: { path: PROTECTED_PATH } },
+                { type: "toolCall", id: "bash-latest", name: "bash", arguments: {} },
+              ],
+              timestamp: t + 200,
+            },
+          },
+          {
+            type: "message",
+            message: { role: "toolResult", toolCallId: "prot-latest", toolName: "read", content: [{ type: "text", text: "protected-verbatim" }], timestamp: t + 500 },
+          },
+          {
+            type: "message",
+            message: { role: "toolResult", toolCallId: "bash-latest", toolName: "bash", content: [{ type: "text", text: "u".repeat(400) }], timestamp: t + 700 },
+          },
+          { type: "message", message: { role: "assistant", content: [{ type: "text", text: `done ${i}` }], timestamp: t + 1000 } },
+        );
+      } else {
+        branch.push(...makeClosedChain(i, baseTs + i * 3000, { toolName: "bash" }).entries);
+      }
+    }
+
+    const { handlers, commands, ctx, appended } = await boot({
+      chainCompressionEnabled: true,
+      minBatchChains: null,
+      protectedPaths: [PROTECTED_GLOB],
+      branch,
+      autoBudgetThreshold: null,
+      budgetTurnDelta: null,
+    });
+    await handlers.get("session_start")!({}, ctx);
+    await commands.get("pruner")!("now", ctx);
+
+    // Beyond rollingWindow=3 are chains 0..4 (5 chains), but chain 4 is in recovery grace (age=3 <= 3),
+    // leaving only 4 eligible chains (< 5) -> warm compression defers.
+    expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(0);
+    const renderedAt8 = await renderContext(branch, handlers, ctx);
+    // Protected read stays verbatim while unprotected tool result is shortened.
+    expect(toolResultText(renderedAt8, "prot-latest")).toBe("protected-verbatim");
+    expect(toolResultText(renderedAt8, "bash-latest")).not.toBe("u".repeat(400));
+    // Graced recovery result stays verbatim.
+    expect(toolResultText(renderedAt8, "tc-4")).toContain("recovered-original-payload-");
+
+    // Adding a 9th closed chain pushes chain 4's age to 9 - 5 = 4 > 3 (grace expired),
+    // so chains 0..5 (6 chains) compress together in one flush.
+    branch.push(...makeClosedChain(8, baseTs + 8 * 3000, { toolName: "bash" }).entries);
+    await commands.get("pruner")!("now", ctx);
+    expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(6);
+  });
+
+  it("accounts for committed prefix and advances chain-anchor floor once on partial append failure", async () => {
+    const branch: any[] = [];
+    const baseTs = Date.now() - 100_000;
+
+    // Chain 0 includes an older protected read + unprotected bash call.
+    branch.push(
+      { type: "message", message: { role: "user", content: [{ type: "text", text: "task 0" }], timestamp: baseTs } },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "r-p-1", name: "read", arguments: { path: PROTECTED_PATH } },
+            { type: "toolCall", id: "b-p-0", name: "bash", arguments: {} },
+          ],
+          timestamp: baseTs + 200,
+        },
+      },
+      {
+        type: "message",
+        message: { role: "toolResult", toolCallId: "r-p-1", toolName: "read", content: [{ type: "text", text: "partial-v1" }], timestamp: baseTs + 500 },
+      },
+      {
+        type: "message",
+        message: { role: "toolResult", toolCallId: "b-p-0", toolName: "bash", content: [{ type: "text", text: "b".repeat(400) }], timestamp: baseTs + 700 },
+      },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "done 0" }], timestamp: baseTs + 1000 } },
+    );
+    for (let i = 1; i < 7; i++) {
+      branch.push(...makeClosedChain(i, baseTs + i * 3000, { toolName: "bash" }).entries);
+    }
+
+    let failSecondChain = true;
+    let chainWrites = 0;
+    const { handlers, commands, ctx, appended } = await boot({
+      chainCompressionEnabled: true,
+      minBatchChains: null,
+      protectedPaths: [PROTECTED_GLOB],
+      branch,
+      autoBudgetThreshold: null,
+      budgetTurnDelta: null,
+      piAppendEntry: (push) => (type, data) => {
+        if (type === "context-prune-chain") {
+          chainWrites++;
+          if (failSecondChain && chainWrites === 2) {
+            throw new Error("disk full on second chain");
+          }
+        }
+        push(type, data);
+      },
+    });
+
+    await handlers.get("session_start")!({}, ctx);
+    await renderContext(branch, handlers, ctx); // prime floor=0
+
+    // Add 8th closed chain containing superseding read r-p-2 and an unprotected bash call.
+    const t7 = baseTs + 7 * 3000;
+    branch.push(
+      { type: "message", message: { role: "user", content: [{ type: "text", text: "task 7" }], timestamp: t7 } },
+      {
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "b-p-7", name: "bash", arguments: {} },
+            { type: "toolCall", id: "r-p-2", name: "read", arguments: { path: PROTECTED_PATH } },
+          ],
+          timestamp: t7 + 200,
+        },
+      },
+      {
+        type: "message",
+        message: { role: "toolResult", toolCallId: "b-p-7", toolName: "bash", content: [{ type: "text", text: "b".repeat(400) }], timestamp: t7 + 500 },
+      },
+      {
+        type: "message",
+        message: { role: "toolResult", toolCallId: "r-p-2", toolName: "read", content: [{ type: "text", text: "partial-v2" }], timestamp: t7 + 700 },
+      },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "done 7" }], timestamp: t7 + 1000 } },
+    );
+
+    await commands.get("pruner")!("now", ctx);
+
+    // First chain stands without rollback; second threw.
+    const chainsAfterFailure = appended.filter((e) => e.type === "context-prune-chain");
+    expect(chainsAfterFailure).toHaveLength(1);
+    expect((chainsAfterFailure[0].data as any).startUserTimestamp).toBe(baseTs);
+
+    // Stats accounted for the committed prefix (1 chain).
+    const statsEntries = appended.filter((e) => e.type === "context-prune-stats");
+    const lastStats = statsEntries[statsEntries.length - 1]?.data as any;
+    expect(lastStats.chainsCompressed).toBe(1);
+
+    // Chain-anchor floor advanced to baseTs so older r-p-1 is now stubbed.
+    const rendered = await renderContext(branch, handlers, ctx);
+    expect(JSON.stringify(rendered)).toContain(supersededStub(PROTECTED_PATH));
+    expect(JSON.stringify(rendered)).not.toContain("partial-v1");
+
+    // Subsequent flush with error cleared does not rewrite chain 0; 4 remaining waiting chains stay below minBatchChains=5.
+    failSecondChain = false;
+    branch.push(...makeClosedChain(8, baseTs + 8 * 3000, { toolName: "bash" }).entries);
+    await commands.get("pruner")!("now", ctx);
+    const chainsAfterRecovery = appended.filter((e) => e.type === "context-prune-chain");
+    // Chains 1..5 (5 new chains) compress without duplicating chain 0 -> total 6 unique chains.
+    expect(chainsAfterRecovery).toHaveLength(6);
+    expect(new Set(chainsAfterRecovery.map((e) => (e.data as any).startUserTimestamp)).size).toBe(6);
+  });
+
+  it("prompt arriving during a multi-chain batch flush awaits it, and mid-batch abort leaves written chains intact", async () => {
+    jest.useFakeTimers();
+
+    // Case 1: prompt awaits an in-flight multi-chain batch flush and sees all 5 written chains.
+    {
+      const branch = twoTurnChainBranch(8);
+      const { handlers, ctx, appended } = await boot({
+        chainCompressionEnabled: true,
+        minBatchChains: null,
+        batchingMode: "turn",
+        autoBudgetThreshold: null,
+        budgetTurnDelta: null,
+        branch,
+      });
+      ctx.hasUI = true;
+      await handlers.get("session_start")!({}, ctx);
+
+      let fuseCallCount = 0;
+      let releaseFirstFuse!: () => void;
+      const firstFuseHeld = new Promise<void>((r) => { releaseFirstFuse = r; });
+      let firstFuseEntered!: () => void;
+      const onFirstFuseEntered = new Promise<void>((r) => { firstFuseEntered = r; });
+
+      streamImpl = (_model, input) => {
+        const promptText = JSON.stringify(input);
+        const isFuse = promptText.includes("<sub-task-summaries>");
+        if (isFuse) {
+          fuseCallCount++;
+          if (fuseCallCount === 1) {
+            firstFuseEntered();
+            return {
+              async *[Symbol.asyncIterator]() {},
+              async result() {
+                await firstFuseHeld;
+                return { stopReason: "stop", content: [{ type: "text", text: "fused chain" }], usage: USAGE };
+              },
+            };
+          }
+        }
+        return okStream();
+      };
+
+      const flushDone = nextFlushDone(appended);
+      await handlers.get("agent_settled")!({ type: "agent_settled", aborted: false }, ctx);
+      jest.advanceTimersByTime(SETTLED_FLUSH_DELAY_MS);
+      await onFirstFuseEntered;
+
+      // Prompt arrives while the multi-chain batch flush is held in fuseRangeSummary.
+      let promptResolved = false;
+      const promptPromise = handlers.get("before_agent_start")!({ prompt: "continue" }, ctx).then(() => {
+        promptResolved = true;
+      });
+      await Promise.resolve();
+      expect(promptResolved).toBe(false);
+
+      releaseFirstFuse();
+      await Promise.all([flushDone, promptPromise]);
+      expect(promptResolved).toBe(true);
+      expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(5);
+      // Only one flush ran (not duplicated by before_agent_start).
+      expect(appended.filter((e) => e.type === "context-prune-flush-metrics")).toHaveLength(1);
+    }
+
+    // Case 2: mid-batch abort after chain 0 is written leaves chain 0 intact and remaining chains gated.
+    {
+      const branch = twoTurnChainBranch(8);
+      const { handlers, commands, ctx, appended } = await boot({
+        chainCompressionEnabled: true,
+        minBatchChains: null,
+        batchingMode: "turn",
+        autoBudgetThreshold: null,
+        budgetTurnDelta: null,
+        branch,
+      });
+      ctx.hasUI = true;
+      await handlers.get("session_start")!({}, ctx);
+
+      let fuseCallCount = 0;
+      let releaseSecondFuse!: () => void;
+      const secondFuseHeld = new Promise<void>((r) => { releaseSecondFuse = r; });
+      let secondFuseEntered!: () => void;
+      const onSecondFuseEntered = new Promise<void>((r) => { secondFuseEntered = r; });
+
+      streamImpl = (_model, input) => {
+        const promptText = JSON.stringify(input);
+        const isFuse = promptText.includes("<sub-task-summaries>");
+        if (isFuse) {
+          fuseCallCount++;
+          if (fuseCallCount === 2) {
+            secondFuseEntered();
+            return {
+              async *[Symbol.asyncIterator]() {},
+              async result() {
+                await secondFuseHeld;
+                return { stopReason: "stop", content: [{ type: "text", text: "fused chain 2" }], usage: USAGE };
+              },
+            };
+          }
+        }
+        return okStream();
+      };
+
+      const flushDone = nextFlushDone(appended);
+      await handlers.get("agent_settled")!({ type: "agent_settled", aborted: false }, ctx);
+      jest.advanceTimersByTime(SETTLED_FLUSH_DELAY_MS);
+      await onSecondFuseEntered;
+
+      // Chain 0 was already appended before chain 1 entered fuseRangeSummary.
+      expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(1);
+
+      // Abort the in-flight flush mid-batch via session_before_tree.
+      const abortPromise = handlers.get("session_before_tree")!({}, ctx);
+      releaseSecondFuse();
+      await Promise.all([flushDone, abortPromise]);
+
+      // Chain 0 stands and unwritten chains 1..4 were not written.
+      expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(1);
+
+      // On the next manual flush with no new chain added, only 4 waiting chains remain (< 5) -> still gated!
+      streamImpl = () => okStream();
+      await commands.get("pruner")!("now", ctx);
+      expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(1);
+    }
+  });
+});
