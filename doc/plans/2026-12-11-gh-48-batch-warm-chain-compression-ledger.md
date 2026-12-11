@@ -3,9 +3,9 @@
 base: 101f8912fc25a57d11fab85a4d9652e77630aaa1
 verification: bun test src/
 checks: commands
-iterations: 3
+iterations: 4
 allowance: 10
-returned: 2 | home | 7daad7d6957cbb167e7d6490a29495e0855dce0e
+returned: 5 | home | 1e046d4839d5523879ad08df068f99355df6e121
 
 | row | status | attempts | evidence |
 |---|---|---|---|
@@ -13,7 +13,7 @@ returned: 2 | home | 7daad7d6957cbb167e7d6490a29495e0855dce0e
 | 2 | done | 1 | timeout -k 30 60 bun test src/chain-compressor.test.ts -t "selectEligible warm batch gate"; 7 pass, 0 fail; 31 expect calls |
 | 3 | done | 0 | timeout -k 30 60 bun test src/config.test.ts -t "minBatchChains normalization"; 1 pass, 0 fail; 11 expect calls |
 | 4 | done | 0 | timeout -k 30 60 bun test src/reload-rearm.integration.test.ts -t "warm chain batching provider independence"; 1 pass, 0 fail; identical gating across Anthropic and OpenAI |
-| 5 | open | 0 | timeout -k 30 60 bun test src/idle-cleanup.integration.test.ts -t "idle cleanup 60m default bypasses warm gate"; 0 pass, 1 fail; Expected length 2, Received length 0 |
+| 5 | done | 1 | timeout -k 30 60 bun test src/idle-cleanup.integration.test.ts -t "idle cleanup 60m default bypasses warm gate"; 9 pass, 0 fail; full file 65 pass, 0 fail |
 | 6 | open | 0 | |
 | 7 | open | 0 | timeout -k 30 60 bun test src/commands.test.ts -t "warm batch gate and 60m idle default UI and docs"; 0 pass, 1 fail; Expected settings overlay to contain default 5 |
 
@@ -23,3 +23,4 @@ row 1 done | Lowered DEFAULT_CONFIG.chainCompression.idleCleanupMinutes to 60 an
 row 3 done | Added optional ChainCompressionConfig.minBatchChains defaulting to 5, MIN_BATCH_CHAINS_PRESETS, and positive-integer normalization in loadConfig | Import MIN_BATCH_CHAINS_PRESETS and DEFAULT_CONFIG.chainCompression.minBatchChains from src/types.ts for gating and settings UI
 row 2 done | Added warm batch gating, writable-chain counting, structural skip cache, and partial-write accounting in chain-compressor.ts and index.ts | Reuse selectEligible minBatchChains/isCountable, isFullyProtectedChain, structuralSkips, onEntryCommitted, and bootExtension minBatchChains: null in src/reload-rearm.integration.test.ts
 row 4 done | Verified warm chain gating has no provider-specific checks and produces identical compression across Anthropic and non-Anthropic models | Reuse warm chain batching provider independence fixture in src/reload-rearm.integration.test.ts
+row 5 done | Verified idle cleanup past 60m and manual /pruner compact bypass minBatchChains, updated legacy 60m fixtures, and added boot minBatchChains option | Reuse boot(..., { minBatchChains: null }) and controlled-clock idle/compact bypass fixtures in src/idle-cleanup.integration.test.ts
