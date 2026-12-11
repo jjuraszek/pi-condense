@@ -77,13 +77,13 @@ describe("loadConfig idle cleanup normalization", () => {
     "defaults the idle threshold in old or partial settings (%j)", async (chainCompression) => {
       await writeContextPrune({ chainCompression });
       expect((await loadConfig()).chainCompression).toEqual({
-        ...DEFAULT_CONFIG.chainCompression, ...chainCompression, idleCleanupMinutes: 180,
+        ...DEFAULT_CONFIG.chainCompression, ...chainCompression, idleCleanupMinutes: 60,
       });
     },
   );
 
   it.each([undefined, null, 0, -1, "60", false, {}, [], NaN, Infinity, -Infinity].map((idleCleanupMinutes) => ({ idleCleanupMinutes })))(
-    "falls back to 180 for an invalid threshold (%j)", async ({ idleCleanupMinutes }) => {
+    "falls back to 60 for an invalid threshold (%j)", async ({ idleCleanupMinutes }) => {
       await writeContextPrune({ chainCompression: { idleCleanupMinutes } });
       expect((await loadConfig()).chainCompression).toEqual(DEFAULT_CONFIG.chainCompression);
     },
@@ -91,7 +91,7 @@ describe("loadConfig idle cleanup normalization", () => {
 
   it("rejects a non-finite JSON number", async () => {
     await writeFile(settingsPath(), '{"contextPrune":{"chainCompression":{"idleCleanupMinutes":1e400}}}');
-    expect((await loadConfig()).chainCompression.idleCleanupMinutes).toBe(180);
+    expect((await loadConfig()).chainCompression.idleCleanupMinutes).toBe(60);
   });
 
   it.each([0.5, 60, 180, 480, 1440])("keeps and round-trips %s minutes without rounding", async (idleCleanupMinutes) => {
@@ -345,16 +345,16 @@ describe("idleCleanupMinutes default 60", () => {
 
 describe("loadConfig minBatchChains normalization", () => {
   it("defaults missing and invalid minBatchChains to 5 while preserving valid integers", async () => {
-    expect((DEFAULT_CONFIG.chainCompression as { minBatchChains?: number }).minBatchChains).toBe(5);
+    expect(DEFAULT_CONFIG.chainCompression.minBatchChains).toBe(5);
     await writeContextPrune({});
-    expect(((await loadConfig()).chainCompression as { minBatchChains?: number }).minBatchChains).toBe(5);
+    expect((await loadConfig()).chainCompression.minBatchChains).toBe(5);
     for (const bad of [0, -1, 2.5, Number.NaN, Number.POSITIVE_INFINITY, null, "5"]) {
       await writeContextPrune({ chainCompression: { minBatchChains: bad } });
-      expect(((await loadConfig()).chainCompression as { minBatchChains?: number }).minBatchChains).toBe(5);
+      expect((await loadConfig()).chainCompression.minBatchChains).toBe(5);
     }
     for (const good of [1, 7]) {
       await writeContextPrune({ chainCompression: { minBatchChains: good } });
-      expect(((await loadConfig()).chainCompression as { minBatchChains?: number }).minBatchChains).toBe(good);
+      expect((await loadConfig()).chainCompression.minBatchChains).toBe(good);
     }
   });
 });

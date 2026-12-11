@@ -48,6 +48,12 @@ function normalize(existing: Partial<ContextPruneConfig>): ContextPruneConfig {
     pruneOn: toPruneOn(merged.pruneOn) ?? DEFAULT_CONFIG.pruneOn,
     chainCompression: {
       ...chainCompression,
+      minBatchChains:
+        typeof chainCompression.minBatchChains === "number" &&
+        Number.isInteger(chainCompression.minBatchChains) &&
+        chainCompression.minBatchChains >= 1
+          ? chainCompression.minBatchChains
+          : DEFAULT_CONFIG.chainCompression.minBatchChains,
       idleCleanupMinutes:
         typeof chainCompression.idleCleanupMinutes === "number" &&
         Number.isFinite(chainCompression.idleCleanupMinutes) &&
