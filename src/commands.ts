@@ -679,10 +679,10 @@ export function registerCommands(
               description: chainCompressionRollingWindowDescription(config),
             },
             (() => {
-              const raw = config.chainCompression.minBatchChains ?? DEFAULT_CONFIG.chainCompression.minBatchChains;
-              const current = Number.isInteger(raw) && raw >= 1
+              const raw = config.chainCompression.minBatchChains;
+              const current = typeof raw === "number" && Number.isInteger(raw) && raw >= 1
                 ? raw
-                : DEFAULT_CONFIG.chainCompression.minBatchChains!;
+                : DEFAULT_CONFIG.chainCompression.minBatchChains ?? 5;
               const currentStr = String(current);
               const presetValues = MIN_BATCH_CHAINS_PRESETS.map((p) => p.value);
               const values = presetValues.includes(currentStr)
