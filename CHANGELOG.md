@@ -7,6 +7,12 @@ Published to npm as [`pi-condense`](https://www.npmjs.com/package/pi-condense) (
 Pushing a `vX.Y.Z` tag triggers `.github/workflows/release.yml`, which runs the tests and
 publishes via OIDC trusted publishing. See `.agents/skills/release/SKILL.md`.
 
+## [Unreleased]
+
+### Fixed
+
+- Summarizer LLM calls now pass Pi's session id to the provider request. Providers that route by conversation id, such as `opencode-go` (`x-opencode-session`), previously rejected summarization with `400 MissingSessionID`.
+
 ## [2.19.0] - 2026-12-11
 
 ### Changed

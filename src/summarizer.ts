@@ -183,6 +183,8 @@ async function runOnce(
       },
       {
         signal,
+        // Provider routing headers (opencode-go's x-opencode-session) and prompt-cache affinity key off the session id.
+        sessionId: ctx.sessionManager.getSessionId(),
         ...summarizerThinkingOptions(config),
       }
     );
