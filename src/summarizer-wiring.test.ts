@@ -117,6 +117,7 @@ function makeCtx(notes: Note[], sessionModel: any = SESSION, primaryModel: any =
   return {
     model: sessionModel,
     authCalls,
+    sessionManager: { getSessionId: () => "test-session" },
     modelRegistry: {
       find: () => primaryModel,
       getApiKeyAndHeaders: async (model: any) => {
@@ -185,6 +186,8 @@ describe("virtual models through the registry", () => {
         expect(calls[0].input.messages[0].role).toBe("user");
         expect(calls[0].opts.apiKey).toBeUndefined();
         expect(calls[0].opts.headers).toBeUndefined();
+        expect(calls[0].opts.sessionId).toBe("test-session");
+        expect(calls[0].opts.cacheRetention).toBe("none");
         expect(notes).toHaveLength(0);
       });
     }

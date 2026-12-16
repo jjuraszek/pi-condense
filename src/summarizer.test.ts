@@ -50,6 +50,7 @@ describe("summarizer prompt", () => {
     const model = { id: "m", provider: "p", name: "M" };
     const ctx = {
       model,
+      sessionManager: { getSessionId: () => "test-session" },
       modelRegistry: {
         find: () => model,
         getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k", headers: {} }),
@@ -71,6 +72,7 @@ describe("summarizer prompt", () => {
     const model = { id: "m", provider: "p", name: "M" };
     const ctx = {
       model,
+      sessionManager: { getSessionId: () => "test-session" },
       modelRegistry: {
         find: () => model,
         getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k", headers: {} }),
