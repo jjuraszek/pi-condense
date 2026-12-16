@@ -187,6 +187,7 @@ describe("virtual models through the registry", () => {
         expect(calls[0].opts.apiKey).toBeUndefined();
         expect(calls[0].opts.headers).toBeUndefined();
         expect(calls[0].opts.sessionId).toBe("test-session");
+        expect(calls[0].opts.cacheRetention).toBe("none");
         expect(notes).toHaveLength(0);
       });
     }

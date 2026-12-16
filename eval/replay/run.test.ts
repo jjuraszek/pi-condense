@@ -81,6 +81,7 @@ test("configured arms use their serializer, pinned context and decorated retenti
     const serialization = arm.serialize(s.batches[0]);
     expect(rt.requests[i].ctx.messages[0].content[0].text).toBe(prompt + "\n\n<tool-call-batch>\n" + serialization + "\n</tool-call-batch>");
     expect(`${rt.requests[i].m.provider}/${rt.requests[i].m.id}`).toBe(model);
+    expect(rt.requests[i].options.sessionId).toBeUndefined();
   }
   const refs = new ToolCallIndexer().allocateSummaryRefs(s.batches[0]);
   const decorated = substituteInlineRefs("7319", refs, ["bash"]) + formatSummaryToolCallRefs(refs);
