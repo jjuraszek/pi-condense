@@ -9,6 +9,7 @@ supersedes: untracked .agents/plans/034-protectedTools-dedup-pending-fixes.md (d
 
 # Summary
 
+> **Superseded by:** [doc/specs/2027-01-01-gh-52-budget-flush-floor.md](./2027-01-01-gh-52-budget-flush-floor.md) - Item 4 — token-budget auto-flush (opt-in) (Config, Pure helper, Trigger wiring)
 Four changes shipped together. Three are correctness/hygiene fixes surfaced by the DCP-parity
 review; one is an opt-in feature (default-off).
 
