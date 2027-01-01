@@ -17,7 +17,7 @@ Every long agent session accumulates raw tool output - file reads, command dumps
 ## Why this, not naive trimming
 
 - **Recoverable, not lossy.** Originals are archived and addressable by a short ref. Summarizing only changes what the model *sees by default* - not what it can retrieve on demand.
-- **Batched against the cache, not per turn.** Pruning fires once per finished unit of work (configurable), so the prompt prefix stays stable in between and providers keep serving it from cache. Pruning every turn instead would bust the cache on every single turn - the opposite of the intended savings.
+- **Batched against the cache, not per turn.** Pruning fires once per finished unit of work, so the prompt prefix stays stable in between and providers keep serving it from cache. Pruning every turn instead would bust the cache on every single turn - the opposite of the intended savings.
 
 The full argument, with diagrams, is in **[PRUNING.md](PRUNING.md)**; this README stays at the "why and how to use it" level.
 
@@ -59,39 +59,43 @@ pi install npm:pi-condense
 ```bash
 /pruner on                          # enable pruning (off by default)
 /pruner model openai/gpt-4.1-mini   # pick a cheap summarizer
-/pruner status                      # see mode, model, trigger, cumulative stats
+/pruner status                      # see state, model, summarizer totals, context metrics
 ```
 
 ## Architecture
 
-| Trigger mode | Fires | Cache impact |
-|---|---|---|
-| `agent-message` (default) | About 1.5 s after the run settles on the agent's final reply, while the session is idle | ~1 cache rewrite per task batch |
-| `on-demand` | Only when you run `/pruner now` | None until you ask |
+While `enabled` is true, pruning is automatic. About 1.5 s after a run settles on the agent's final reply, while the session is idle, pi-condense summarizes all tool work since your last message together - about one prompt-cache rewrite per task.
 
-The final `agent-message` flush stays off the run's critical path. The run settles first, so the session is idle and an orchestrator has its child's result before any summarizer request is sent:
+This final flush stays off the run's critical path. The run settles first, so the session is idle and an orchestrator has its child's result before any summarizer request is sent:
 
 - A session shut down within the 1.5 s delay sends no summarizer request. One shut down while the request is in flight drops it and writes no summary.
 - A prompt submitted while the flush is running waits only for the rest of it.
 - A prompt submitted before the flush has started runs it first, ahead of the prompt's first model request.
 
-[PRUNING.md](PRUNING.md#cache-impact-trade-off) lists what each session event does to the flush. Queued follow-up messages continue the current run, which has not settled, so they neither start this flush nor wait for it. The `turn_end` budget/delta/frontier-gap flushes, when set, still summarize mid-run in every mode.
+[PRUNING.md](PRUNING.md#cache-impact-trade-off) lists what each session event does to the flush. Queued follow-up messages continue the current run, which has not settled, so they neither start this flush nor wait for it. The `turn_end` budget/delta/frontier-gap flushes, when set, still summarize mid-run.
 
 pi-condense treats a session without a UI (`pi -p`, `--mode json`, an SDK host with no UI context) as single-prompt and starts no flush after its reply: for a single-prompt `-p` / `--mode json` child, nothing reads the pruned context afterwards. A multi-message print run or a headless SDK host flushes the previous run's pending work at the top of each later prompt, and can add those `turn_end` flushes to prune mid-run: set `autoBudgetThreshold` (e.g. `0.8`), `budgetTurnDelta`, or `frontierGapThresholdTokens` to enable them. Recovered-only work does not flush at a no-UI session's first prompt after a fork or resume; prompt-start flushing requires batches queued by that extension instance.
 
-### Trigger mode for subagent children
+### Settings for subagent children
 
-pi-condense reads `contextPrune` from the agent directory's `settings.json` at each session start or resume: children use the top-level session's values unless their launch overrides them. Children closed when they report send no final flush under either mode, so most need no override. For one agent type's `contextPrune` values, use pi-cohort's `settings` override (8.1.0 or later):
+pi-condense reads its settings from the agent directory's `settings.json` at each session start or resume: children use the top-level session's values unless their launch overrides them. Children closed when they report send no final flush, so most need no override. To give one agent type its own values, use pi-cohort's `settings` override (8.1.0 or later). This one makes long-running children prune mid-run once they reach 80% of the context window:
 
 ```json
-{ "contextPrune": { "pruneOn": "on-demand" } }
+{ "condense": { "autoBudgetThreshold": 0.8 } }
 ```
 
 [pi-cohort's launch rules](https://github.com/jjuraszek/pi-cohort/blob/main/skills/pi-cohort/reference/config-fields.md#child-settings-override-settings) take the first value set: call `settings`, agent-config `settings`, then the top-level session's file; a call-level override is not replayed on resume, an override is not handed down to the child's own children, and there is no single default for all children.
 
-`on-demand` flushes on `/pruner now` or configured `turn_end` budget/delta/frontier-gap triggers. A `/pruner` change in an overridden child saves to its private agent directory and ends with it.
+Use the same key in the override and in the top-level session's file. The override merges into that file, and pi-condense reads only one key from the result:
 
-Before any summarizer call, a pre-flush pipeline can drop or redirect a batch at zero LLM cost: protected tools/paths are never touched, content-hash duplicates are aliased to the original, batches too small to be worth summarizing are skipped outright, and oversized single results are spilled straight to a sidecar file. Closed tool-call chains older than a rolling window accumulate behind a warm batch gate before range-compressing together (or compress immediately on idle cleanup or `/pruner compact`). Full pipeline and each safeguard: [PRUNING.md § Pre-flush Pipeline & Safeguards](PRUNING.md#pre-flush-pipeline--safeguards), [§ Chain Compression](PRUNING.md#chain-compression).
+| Top-level file has | Override sets | Result in the child |
+|---|---|---|
+| `condense` | `contextPrune` | The override is ignored without a warning |
+| only `contextPrune` | `condense` | The whole `contextPrune` block is ignored, so every setting the override leaves out, `enabled` included, returns to its default |
+
+A `/pruner` change in an overridden child saves to its private agent directory and ends with it.
+
+Before any summarizer call, a pre-flush pipeline can drop or redirect a batch at zero LLM cost: protected tools/paths are never touched, content-hash duplicates are aliased to the original, batches too small to be worth summarizing are skipped outright, and oversized single results are spilled straight to a sidecar file. Closed tool-call chains older than the newest three wait until five have accumulated, then compress together. After an idle gap of more than 60 minutes, or the model's declared cache lifetime if that is longer, the next human prompt first compresses every eligible closed chain. Full pipeline and each safeguard: [PRUNING.md § Pre-flush Pipeline & Safeguards](PRUNING.md#pre-flush-pipeline--safeguards), [§ Chain Compression](PRUNING.md#chain-compression).
 
 ### External cost channel
 
@@ -107,7 +111,7 @@ Every summarizer cost update is emitted on the shared `pi.events` channel `cost:
 | Prune frontier | The last attempted prune boundary - advances even on a skip, so nothing is reconsidered twice |
 | Diagnostics (`diag u/m/o/b`) | A self-hiding status-line segment surfacing prune-time degradations: `u` = unresolved chain range, `m` = detection/render id mismatch (informational, does not change what's dropped), `o` = orphan tool-result sweep, `b` = a zero-coverage chain with nothing left to backfill (genuine span mismatch, see below). Each letter's count is omitted when zero; the whole segment disappears when all four are zero. Backing session entries are `context-prune-diagnostic` - see below |
 | Context metrics (`thinking`/`chain share`/`frontier gap`) | Open-cycle thinking tokens, largest-chain share, frontier gap - what the pruner cannot (yet) reclaim, notably in single-chain sessions. Shown on `/pruner status`, never on the footer. See below and [PRUNING.md § Single-chain sessions](PRUNING.md#single-chain-sessions) |
-| Prompt-cache interaction | Why batching (not per-turn pruning) is the default - see [PRUNING.md](PRUNING.md#how-prefix-caching-works) |
+| Prompt-cache interaction | Why pruning runs per batch, not per turn - see [PRUNING.md](PRUNING.md#how-prefix-caching-works) |
 | `cost:external` | The shared cost-reporting channel pi-condense emits on (see above) |
 
 ### Diagnostic entries (`context-prune-diagnostic`)
@@ -116,9 +120,9 @@ The status-line `diag u<N>/m<N>/o<N>/b<N>` segment above is backed by `context-p
 
 ### Uncovered chains compress too
 
-`/pruner compact` and the automatic flush both compress eligible chains **even when no per-batch summary ever covered them** - a trivial batch, an oversized-skip, a fully-deduped batch, or a plain capture miss all used to strand the chain permanently with a `no-summary` skip. These chains now get a deterministic, zero-LLM-cost stub body (call count, tool histogram, span duration, working `t<N>` refs) instead; the raw tool outputs are archived exactly like the covered path and stay recoverable via `context_tree_query`. **Exception:** a zero-coverage chain whose middle calls are *all* protected stays uncompressed (plain `no-summary` skip, no diagnostic) - every output would relocate verbatim into the synthetic body anyway, so compressing saves nothing. Full mechanics: [PRUNING.md § Deterministic fallback (uncovered chains)](PRUNING.md#deterministic-fallback-uncovered-chains).
+The automatic flush and idle cleanup both compress eligible chains **even when no per-batch summary ever covered them** - a trivial batch, an oversized-skip, a fully-deduped batch, or a plain capture miss all used to strand the chain permanently with a `no-summary` skip. These chains now get a deterministic, zero-LLM-cost stub body (call count, tool histogram, span duration, working `t<N>` refs) instead; the raw tool outputs are archived exactly like the covered path and stay recoverable via `context_tree_query`. **Exception:** a zero-coverage chain whose middle calls are *all* protected stays uncompressed (plain `no-summary` skip, no diagnostic) - every output would relocate verbatim into the synthetic body anyway, so compressing saves nothing. Full mechanics: [PRUNING.md § Deterministic fallback (uncovered chains)](PRUNING.md#deterministic-fallback-uncovered-chains).
 
-**Limitation:** a chain stranded in an otherwise-idle session is not healed by `/pruner now` on an empty queue (the flush returns early before chain detection runs at all) - it heals on the next flush that has any work, or immediately via `/pruner compact`.
+**Limitation:** a flush with nothing queued returns before chain detection runs, so a chain stranded in an otherwise-idle session waits for the next flush that has work, or for the first human prompt past the idle gap.
 
 ### Context metrics (`context-prune-flush-metrics`)
 
@@ -140,7 +144,6 @@ These are most informative for long single-chain sessions where Phase 3 (chain c
 - Pruning only applies to batches captured *while enabled*. Enabling mid-session does not retroactively summarize earlier turns.
 - Summarizer calls run synchronously inside the turn boundary, so they add latency proportional to the summarizer model's response time. Pick a fast one.
 - Content-hash dedup only matches against records already in the indexer (cross-flush); two identical outputs within the *same* flush both go through the summarizer.
-- The tree browser (`/pruner tree`) does not inline original tool outputs - use `context_tree_query` for that.
 
 ## Install
 
@@ -182,20 +185,29 @@ By default the extension is **off**. `/pruner on` enables it and it stays enable
 
 ## Configuration - the knobs most people touch
 
-Settings live under `contextPrune` in `<agent-dir>/settings.json` (`$PI_CODING_AGENT_DIR` if set, else `~/.pi/agent`). Each pi preset gets its own settings. A `settings.json` that cannot be read as a JSON object is never overwritten by a `/pruner` change: the change applies to the current session and an error notification names the file.
+Settings live under `condense` in `<agent-dir>/settings.json` (`$PI_CODING_AGENT_DIR` if set, else `~/.pi/agent`). Each pi preset gets its own settings.
+
+```json
+{
+  "condense": {
+    "enabled": true,
+    "summarizerModel": "openai/gpt-4.1-mini"
+  }
+}
+```
+
+`contextPrune` is a deprecated, read-only fallback: pi-condense reads it only when `condense` is absent and never writes it. To migrate, rename the key to `condense`. [Settings namespace](doc/configuration.md#settings-namespace) lists which key wins and what each warning means.
+
+A `settings.json` that cannot be read as a JSON object is never overwritten by a `/pruner` change: the change applies to the current session and an error notification names the file.
 
 | Key | Default | Notes |
 |---|---|---|
 | `enabled` | `false` | Master switch (or just use `/pruner on`) |
 | `summarizerModel` | `"default"` | Pin a cheap model instead of reusing your active one - see the plan-by-plan table in [doc/configuration.md](doc/configuration.md#choosing-a-summarizer-model) |
-| `pruneOn` | `agent-message` | Trigger mode (`agent-message`, `on-demand`) - see Architecture above |
-| `chainCompression.minBatchChains` | `5` | Warm chain-compression gate: wait until at least this many eligible closed chains accumulate beyond `chainCompression.rollingWindow` (default `3`) before compressing them together in one flush. Keeps prompt prefixes stable across active turns while per-batch tool-result shortening continues. Idle cleanup and `/pruner compact` bypass this gate; `/pruner now` honors it. `/pruner settings` cycles `1`, `3`, `5`, `10`, `20`. See [rolling window and warm batching](PRUNING.md#rolling-window). |
-| `chainCompression.idleCleanupMinutes` | `60` | Before the first request of a human prompt after this idle gap, compress eligible closed chains (bypassing `rollingWindow` and `minBatchChains`) and replace their waiting superseded reads, without fusing summaries. Requires pruning and chain compression in `agent-message` mode; honors a longer declared cache lifetime. Assistant and `cache_warm` entries restart the clock. `/pruner settings` cycles `60`, `180`, `480`, `1440` minutes. An already saved `180` in `settings.json` stays in effect until changed in `/pruner settings` or removed from `settings.json`. See [idle cleanup](PRUNING.md#idle-cleanup). |
-| `autoBudgetThreshold` | `null` | Fraction (e.g. `0.8`) of the context window that force-flushes everything regardless of `pruneOn`; the trigger point is capped at 300k tokens |
+| `autoBudgetThreshold` | `null` | Fraction (e.g. `0.8`) of the context window that force-flushes everything mid-run instead of waiting for the final reply; the trigger point is capped at 300k tokens |
 | `frontierGapThresholdTokens` | `null` | Opt-in absolute-token flush trigger: fires at `turn_end` once the un-pruned tail past the prune frontier reaches N tokens, regardless of window size; recommended starting value `80000` |
 | `maxImagesPerRequest` | `null` | Once a request carries more than N images, the oldest become a text note (in cache-friendly steps of half of N) so a long session stays under a provider's per-request image limit; applies even with pruning off. `null` = built-in limit for the model's API (Anthropic Messages: 100; others: no cap); a number overrides it for every API |
-| `protectedTools` / `protectedPaths` | `[]` / `["**/skills/**/*.md", "**/gauntlet-overrides.md", "**/gauntlet.md"]` | Tool names / path globs that bypass summarization, including reads made inside codemode scripts through the result's recorded nested calls (`nestedCalls`). A protected scripted read stays verbatim and is not stubbed by a later read of the same path; only direct reads can supersede earlier reads when their delivered lines cover them and the cache-rewrite cadence allows it. An incomplete nested-call record (over 8 KiB of arguments per call, 32 KiB total, 256 calls, or a call still running when the script ends) keeps the whole result inline verbatim regardless of `protectedPaths`, even above `spillThreshold`. `protectedPaths: []` disables path matching only |
-| `spillThreshold` | `65536` | Chars above which a single oversized result spills straight to a sidecar file |
+| `protectedTools` / `protectedPaths` | `[]` / `["**/skills/**/*.md", "**/gauntlet-overrides.md", "**/gauntlet.md"]` | Tool names / path globs that bypass summarization, including reads made inside codemode scripts through the result's recorded nested calls (`nestedCalls`). A protected scripted read stays verbatim and is not stubbed by a later read of the same path; only direct reads can supersede earlier reads when their delivered lines cover them and the cache-rewrite cadence allows it. An incomplete nested-call record (over 8 KiB of arguments per call, 32 KiB total, 256 calls, or a call still running when the script ends) keeps the whole result inline verbatim regardless of `protectedPaths`, even when it is large enough to spill to a file. `protectedPaths: []` disables path matching only |
 
 The default also keeps reads of [pi-gauntlet](https://github.com/jjuraszek/pi-gauntlet)'s `gauntlet.md` (under `.pi/`, the repo root, or `doc/`) and `gauntlet-overrides.md` verbatim so the repo's rules stay available for gate decisions after pruning.
 

@@ -3,9 +3,9 @@
 base: 82a19929c03b3c254f4a45714fb0921b293611da
 verification: npm test
 checks: commands
-iterations: 3
+iterations: 4
 allowance: 10
-returned: 4 | home | 0508d5f22e14fe10481f29f6401eda5f3af58ea9
+returned: 5 | home | 0daf357b34df17816ff466f7428fb8c3f8448fb9
 
 | row | status | attempts | evidence |
 |---|---|---|---|
@@ -13,14 +13,14 @@ returned: 4 | home | 0508d5f22e14fe10481f29f6401eda5f3af58ea9
 | 2 | done | 0 | timeout -k 30 180 bun test src/config.test.ts src/reload-rearm.integration.test.ts -t "legacy contextPrune fallback"; 6 passed; 0 failed |
 | 3 | done | 0 | timeout -k 30 120 bun test src/config.test.ts -t "condense precedence over contextPrune"; 5 passed; 0 failed |
 | 4 | done | 1 | timeout -k 30 120 bun test src/config.test.ts -t "condense-only save"; 1 passed; 0 failed |
-| 5 | open | 0 | timeout -k 30 120 bun test src/commands.test.ts -t "namespace documentation"; 0 passed; 2 failed; neither doc names condense |
+| 5 | done | 1 | timeout -k 30 120 bun test src/commands.test.ts -t "namespace documentation"; 2 passed; 0 failed |
 | 6 | done | 0 | timeout -k 30 180 bun test src/commands.test.ts src/reload-rearm.integration.test.ts -t "automatic-only"; 7 passed; 0 failed |
 | 7 | done | 0 | timeout -k 30 180 bun test src/batch-capture.test.ts -t "agent-message grouping"; 1 passed; 0 failed |
 | 8 | done | 0 | timeout -k 30 180 bun test src/reload-rearm.integration.test.ts -t "skip notifications"; 3 passed; 0 failed |
 | 9 | done | 0 | timeout -k 30 180 bun test src/config.test.ts src/commands.test.ts -t "internal tuning knobs"; 5 passed; 0 failed |
 | 10 | done | 0 | timeout -k 30 180 bun test src/config.test.ts src/reload-rearm.integration.test.ts -t "settings allowlist"; 25 passed; 0 failed |
 | 11 | done | 0 | timeout -k 30 120 bun test src/commands.test.ts -t "retained /pruner surface"; 4 passed; 0 failed |
-| 12 | open | 0 | timeout -k 30 120 bun test src/commands.test.ts -t "retained surface documentation"; 0 passed; 3 failed; both docs still name retired commands and settings |
+| 12 | done | 0 | timeout -k 30 120 bun test src/commands.test.ts -t "retained surface documentation"; 3 passed; 0 failed |
 
 ## Decisions
 
@@ -35,3 +35,5 @@ row 8 done | Small, oversized and duplicate batches are skipped silently and rec
 row 9 done | The thirteen tuning values are fixed constants and no longer appear as settings, commands or overlay rows. | INTERNAL_DEFAULTS in src/types.ts; summarizer timeouts can be overridden through the timeouts option.
 row 10 done | Unknown keys are dropped on load and save, and a terminal session names them in one warning. | nothing new to build on
 row 11 done | The pruner command keeps seven subcommands, the picker, five editable settings and two read-only rows. | SUBCOMMANDS and HELP_TEXT in src/commands.ts list exactly what rows 5 and 12 must document.
+row 5 done | README.md and doc/configuration.md now name condense as the settings key and contextPrune as a deprecated read-only fallback; PRUNING.md and CHANGELOG.md are not updated yet. | The Settings namespace section in doc/configuration.md lists which key wins and when each warning appears; link to it from PRUNING.md and CHANGELOG.md.
+row 12 done | Both docs cover only the seven commands and ten settings; doc/configuration.md still describes a footer think/gap/chain suffix that the status line never shows. | The Fixed behavior table in doc/configuration.md holds the built-in values; PRUNING.md can link to it instead of naming the removed settings.
