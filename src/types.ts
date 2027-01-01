@@ -563,13 +563,16 @@ export interface SummaryMessageDetails {
   timestamp: number;
 }
 
-/** Snapshot of what the pruner cannot (yet) reclaim. All token values are Math.round(JSON-chars / 4). */
+/** Snapshot of what the pruner cannot (yet) reclaim. Sizes are JSON chars, except frontierGapTokens. */
 export interface ContextMetricsSnapshot {
-  /** Est. tokens of thinking blocks retained in the trailing open segment. */
+  /** Est. tokens of thinking blocks retained in the trailing open segment: Math.round(JSON chars / 4). */
   openCycleThinkingTokens: number;
   /** max(largest closed chain, open segment) chars / total branch chars, 0-100. */
   largestChainSharePct: number;
-  /** Est. tokens of summarization-eligible unsummarized toolResults after the frontier. */
+  /**
+   * Est. tokens of summarization-eligible unsummarized toolResults after the frontier.
+   * Counts only what the model sees, per message: text chars / 4 plus 1,600 per image; metadata adds nothing.
+   */
   frontierGapTokens: number;
 }
 

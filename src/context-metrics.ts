@@ -16,8 +16,19 @@ export function charsOf(msg: any): number {
   return JSON.stringify({ ...msg, content }).length + imageCount * IMAGE_TOKEN_ESTIMATE * 4;
 }
 
+// Model-visible content only: metadata such as `details` never reaches the LLM.
 function tokensOf(msg: any): number {
-  return Math.round(charsOf(msg) / 4);
+  const content = msg.content;
+  let chars = 0;
+  if (typeof content === "string") {
+    chars = content.length;
+  } else if (Array.isArray(content)) {
+    for (const block of content) {
+      if (block?.type === "text" && typeof block.text === "string") chars += block.text.length;
+      else if (block?.type === "image") chars += IMAGE_TOKEN_ESTIMATE * 4;
+    }
+  }
+  return Math.round(chars / 4);
 }
 
 function isTextOnlyAssistant(msg: any): boolean {
