@@ -2,7 +2,7 @@
  * context-prune — Pi extension entry point
  *
  * Wires together all modules:
- *   config       — load/save <agent-dir>/settings.json `contextPrune` namespace (honors PI_CODING_AGENT_DIR)
+ *   config       — load/save <agent-dir>/settings.json `condense` namespace (honors PI_CODING_AGENT_DIR)
  *   batch-capture — serialize turn_end event into CapturedBatch
  *   summarizer   — call LLM to summarize a CapturedBatch
  *   indexer      — maintain Map<occurrenceKey, ToolCallRecord> + session persistence
@@ -15,10 +15,10 @@
 
 import { getPromptCacheTtlMs, type NestedToolCalls } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, InputSource, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { loadConfig } from "./src/config.js";
+import { LEGACY_SETTINGS_KEY, SETTINGS_KEY, loadConfigWithNotices } from "./src/config.js";
 import { capImages, imageLimitFor } from "./src/image-cap.js";
-import { captureBatch, captureUnindexedBatchesFromSession, deriveLiveTurnIndex, groupBatchesByMode, projectBranchMessages } from "./src/batch-capture.js";
-import { summarizeBatch, summarizeBatches, summarizeRange } from "./src/summarizer.js";
+import { captureBatch, captureUnindexedBatchesFromSession, deriveLiveTurnIndex, groupBatchesByAgentMessage, projectBranchMessages } from "./src/batch-capture.js";
+import { summarizeBatches, summarizeRange } from "./src/summarizer.js";
 import { FallbackController } from "./src/summarizer-fallback.js";
 import { ToolCallIndexer } from "./src/indexer.js";
 import { pruneMessages } from "./src/pruner.js";
@@ -35,10 +35,10 @@ import type {
   FlushOptions,
   ContextMetricsSnapshot,
   FlushMetricsEntry,
-  FlushTrigger,
 } from "./src/types.js";
 import {
   DEFAULT_CONFIG,
+  INTERNAL_DEFAULTS,
   CUSTOM_TYPE_SUMMARY,
   CUSTOM_TYPE_STATS,
   CUSTOM_TYPE_FRONTIER,
@@ -191,13 +191,10 @@ export default function (pi: ExtensionAPI) {
   };
 
   // ── Helper: capture + trim + group pending batches (no LLM work) ──────────
-  // Exposed to commands.ts via registerCommands so /pruner now can preview the
-  // queue before opening the multi-row progress overlay.
   // `rethrow` is for probeRearm only: it needs to observe a rescan failure so
-  // it can console.error and leave rearmedPending false, per spec. Every
-  // other caller (turn_end capture path,
-  // flushPending, /pruner commands) keeps the existing swallow-and-fall-back
-  // behavior so a transient getBranch failure there never blocks the turn.
+  // it can console.error and leave rearmedPending false.
+  // flushPending keeps the swallow-and-fall-back behavior so a transient
+  // getBranch failure there never blocks the turn.
   const capturePendingBatches = (ctx: any, opts?: { rethrow?: boolean }): CapturedBatch[] => {
     let batches: CapturedBatch[] = [];
     try {
@@ -210,7 +207,7 @@ export default function (pi: ExtensionAPI) {
     batches = batches
       .map((batch) => trimBatchToPendingRange(batch))
       .filter((batch): batch is CapturedBatch => batch !== null);
-    return groupBatchesByMode(batches, currentConfig.value.batchingMode);
+    return groupBatchesByAgentMessage(batches);
   };
 
   // Arms the one-shot rearm flag when the persisted branch holds un-pruned
@@ -227,30 +224,21 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
-  // Summarizes + indexes all pending batches.
-  // When options.onProgress is provided batches are processed sequentially
-  // (one LLM call each) so the caller can update per-row UI. Otherwise all
-  // batches are summarized in parallel (one summarizeBatches call).
-  // Runtime delivery is used while the agent/tool loop is active so Pi can place
-  // steer messages at protocol-safe boundaries. Session delivery writes straight
-  // to the session: its callers run between agent turns or runs, and print-mode Pi
-  // may invalidate pi.* while the summarizer LLM call is in flight.
-  // Range-summary fuser injected into compressEligible (B). Returns undefined
-  // when fuseRangeSummary is off so the compressor keeps the per-batch concat.
+  // Range-summary fuser injected into compressEligible (B).
   // Each successful fusion folds its usage + bumps the rangesSummarized counter.
-  const makeFuseRange = (ctx: any, signal?: AbortSignal): ((text: string) => Promise<string | null>) | undefined => {
-    if (!currentConfig.value.chainCompression.fuseRangeSummary) return undefined;
-    return async (text: string) => {
-      const r = await summarizeRange(text, currentConfig.value, ctx, { controller: fallbackController, signal });
-      if (r) {
-        statsAccum.add(r.usage);
-        statsAccum.addRangesSummarized(1);
-      }
-      return r?.summaryText ?? null;
-    };
+  const makeFuseRange = (ctx: any, signal: AbortSignal) => async (text: string): Promise<string | null> => {
+    const r = await summarizeRange(text, currentConfig.value, ctx, { controller: fallbackController, signal });
+    if (r) {
+      statsAccum.add(r.usage);
+      statsAccum.addRangesSummarized(1);
+    }
+    return r?.summaryText ?? null;
   };
 
-  const flushPending = async (ctx: any, options: FlushOptions = {}): Promise<FlushResult> => {
+  // Summarizes + indexes all pending batches, one parallel LLM call per batch.
+  // Writes straight to the session: callers run between agent turns or runs, and
+  // print-mode Pi may invalidate pi.* while the summarizer LLM call is in flight.
+  const flushPending = async (ctx: any, options: FlushOptions): Promise<FlushResult> => {
     if (sessionEnd.signal.aborted) return { ok: false, reason: "aborted" };
     if (isFlushing) return { ok: false, reason: "already-flushing" };
     const signal = options.signal ? AbortSignal.any([options.signal, sessionEnd.signal]) : sessionEnd.signal;
@@ -263,13 +251,11 @@ export default function (pi: ExtensionAPI) {
     // observability entry reflects what triggered this attempt, not what's
     // left after it ran.
     const entryMetrics: ContextMetricsSnapshot = computeMetricsSnapshot(ctx) ?? EMPTY_METRICS_SNAPSHOT;
-    const trigger: FlushTrigger = options.trigger ?? "manual";
-    const delivery = options.delivery ?? "runtime";
+    const { trigger } = options;
 
     // One-entry-per-attempt tracking, emitted once from the outer `finally`
-    // below. `appendEntry` is assigned only once `sessionManager` is captured
-    // (session delivery); until then (empty/aborted/pre-capture-failure exits)
-    // the emitter falls back to pi.appendEntry.
+    // below. `appendEntry` is assigned only once `sessionManager` is captured;
+    // if that capture fails the emitter falls back to pi.appendEntry.
     let capturedBatches = 0;
     let processedCount = 0;
     let stubCount = 0;
@@ -288,9 +274,7 @@ export default function (pi: ExtensionAPI) {
         outcome,
         metrics: entryMetrics,
       };
-      const appender: (type: string, data: unknown) => void = appendEntry
-        ? delivery === "runtime" ? (type, data) => pi.appendEntry(type, data) : appendEntry
-        : (type, data) => pi.appendEntry(type, data);
+      const appender = appendEntry ?? ((type: string, data?: unknown) => pi.appendEntry(type, data));
       try {
         appender(CUSTOM_TYPE_FLUSH_METRICS, entry);
       } catch {
@@ -301,23 +285,19 @@ export default function (pi: ExtensionAPI) {
     let batches: CapturedBatch[] = [];
     let sessionManager: SessionAppender | undefined;
     try {
-      // Bind the session appender as soon as delivery is known, BEFORE the
-      // empty-capture/aborted exits below — so emitFlushMetricsOnce's finally
-      // emit routes through sessionManager for those exits too, instead of
-      // falling back to the (possibly stale, print-mode) pi.appendEntry.
-      if (delivery === "session") {
-        try {
-          sessionManager = ctx.sessionManager as unknown as SessionAppender;
-          appendEntry = (customType: string, data?: unknown) => sessionManager!.appendCustomEntry(customType, data);
-        } catch (err) {
-          outcome = "error";
-          return { ok: false, reason: isStaleContextError(err) ? "stale-context" : "failed", error: errorMessage(err) };
-        }
+      // Bind the session appender BEFORE the empty-capture/aborted exits
+      // below — so emitFlushMetricsOnce's finally emit routes through
+      // sessionManager for those exits too, instead of falling back to the
+      // (possibly stale, print-mode) pi.appendEntry.
+      try {
+        sessionManager = ctx.sessionManager as unknown as SessionAppender;
+        appendEntry = (customType: string, data?: unknown) => sessionManager!.appendCustomEntry(customType, data);
+      } catch (err) {
+        outcome = "error";
+        return { ok: false, reason: isStaleContextError(err) ? "stale-context" : "failed", error: errorMessage(err) };
       }
 
-      // Use pre-captured batches if provided (avoids double-capture when the
-      // caller previewed the queue before opening the progress overlay).
-      batches = options.previewedBatches ?? capturePendingBatches(ctx);
+      batches = capturePendingBatches(ctx);
       capturedBatches = batches.length;
 
       if (batches.length === 0) {
@@ -341,14 +321,6 @@ export default function (pi: ExtensionAPI) {
       const appendSummaryMessage = (content: string, details: unknown) =>
         sessionManager!.appendCustomMessageEntry(CUSTOM_TYPE_SUMMARY, content, false, details);
 
-      // Routes alias persistence through whichever delivery is active so the
-      // dedup pre-flush pass writes CUSTOM_TYPE_DEDUP_ALIAS entries via the
-      // same path the rest of the flush uses.
-      const persistAlias: (customType: string, data?: unknown) => void =
-        delivery === "runtime"
-          ? (type, data) => pi.appendEntry(type, data)
-          : appendEntry!;
-
       // ── Pre-flush content-hash dedup pass ────────────────────────────
       // For each tool call, check the indexer's contentHashToOriginal map.
       // A hit means an identical (toolName, normalized resultText) pair has
@@ -365,39 +337,34 @@ export default function (pi: ExtensionAPI) {
       //     existing result loop treats them the same way it treats trivial
       //     batches (advance the frontier without writing a summary).
       const dedupedPerBatch: { toolCalls: import("./src/types.js").CapturedToolCall[]; rawChars: number }[] = batches.map(() => ({ toolCalls: [], rawChars: 0 }));
-      const dedupEnabled = currentConfig.value.dedupByContentHash;
-      if (dedupEnabled) {
-        for (let i = 0; i < batches.length; i++) {
-          const batch = batches[i];
-          const remaining: typeof batch.toolCalls = [];
-          for (const tc of batch.toolCalls) {
-            const originalId = indexer.lookupByContent(tc.toolName, tc.resultText);
-            const key = occKey(tc.toolCallId, tc.resultTimestamp);
-            if (originalId && originalId !== key) {
-              indexer.registerDuplicate(key, originalId, persistAlias);
-              dedupedPerBatch[i].toolCalls.push(tc);
-              dedupedPerBatch[i].rawChars += tc.resultText.length;
-            } else {
-              remaining.push(tc);
-            }
+      for (let i = 0; i < batches.length; i++) {
+        const batch = batches[i];
+        const remaining: typeof batch.toolCalls = [];
+        for (const tc of batch.toolCalls) {
+          const originalId = indexer.lookupByContent(tc.toolName, tc.resultText);
+          const key = occKey(tc.toolCallId, tc.resultTimestamp);
+          if (originalId && originalId !== key) {
+            indexer.registerDuplicate(key, originalId, appendEntry);
+            dedupedPerBatch[i].toolCalls.push(tc);
+            dedupedPerBatch[i].rawChars += tc.resultText.length;
+          } else {
+            remaining.push(tc);
           }
-          // Shallow-clone the batch so we don't mutate the captured array
-          // (pendingBatches consumers retain the original shape on retry).
-          batches[i] = { ...batch, toolCalls: remaining };
         }
+        // Shallow-clone the batch so we don't mutate the captured array
+        // (pendingBatches consumers retain the original shape on retry).
+        batches[i] = { ...batch, toolCalls: remaining };
       }
 
       // ── Pre-flush trivial filter ─────────────────────────────────
       // Classify each batch by total raw resultText chars BEFORE any LLM call.
       // Batches below minBatchChars are marked trivial: the summarizer is
       // skipped entirely, the frontier still advances, and the original
-      // tool-result messages stay verbatim in context. minBatchChars === 0
-      // disables the guard (every batch goes to the summarizer).
+      // tool-result messages stay verbatim in context.
       //
       // A batch whose entire toolCalls array was just deduped is flagged
       // `isFullyDeduped` so the result loop slots it as "deduped" without
-      // confusing it with the trivial path (different outcome + notification).
-      const minChars = currentConfig.value.minBatchChars;
+      // confusing it with the trivial path (different outcome).
       const batchRawChars = batches.map((b) =>
         b.toolCalls.reduce((s, tc) => s + tc.resultText.length, 0),
       );
@@ -405,7 +372,7 @@ export default function (pi: ExtensionAPI) {
         dedupedPerBatch[i].toolCalls.length > 0 && b.toolCalls.length === 0,
       );
       const isTrivial = batchRawChars.map(
-        (c, i) => !isFullyDeduped[i] && minChars > 0 && c < minChars && batches[i].toolCalls.length > 0,
+        (c, i) => !isFullyDeduped[i] && c < INTERNAL_DEFAULTS.minBatchChars && batches[i].toolCalls.length > 0,
       );
       const nonTrivialIndices: number[] = [];
       for (let i = 0; i < batches.length; i++) {
@@ -418,65 +385,25 @@ export default function (pi: ExtensionAPI) {
         setPruneStatusWidget(ctx, currentConfig.value, "prune: summarizing…");
       }
 
-      const reportBatchTextProgress = (index: number, total: number, batch: CapturedBatch, receivedChars: number) => {
-        options.onBatchTextProgress?.(index, total, batch, receivedChars);
-      };
-
-      // Summarize the non-trivial subset. When onProgress is provided
-      // (/pruner now overlay) we process sequentially so each row can be
-      // checked off as its LLM call completes. Trivial and fully-deduped
-      // batches emit a "skipped" progress event immediately, with no
-      // spinner / no LLM call. The final `results` array is index-aligned
-      // to `batches`, with possible values: SummarizeResult (success),
-      // null (LLM failure), "trivial" (pre-flush small-batch skip), or
+      // Summarize the non-trivial subset in parallel. The final `results` array
+      // is index-aligned to `batches`, with possible values: SummarizeResult
+      // (success), null (LLM failure), "trivial" (pre-flush small-batch skip), or
       // "deduped" (pre-flush dedup ate every tool call in this batch).
       type ResultSlot = import("./src/types.js").SummarizeResult | null | "trivial" | "deduped";
       const results: ResultSlot[] = new Array(batches.length).fill(null);
 
-      if (options.onProgress) {
-        for (let i = 0; i < batches.length; i++) {
-          if (isFullyDeduped[i]) {
-            options.onProgress(i, batches.length, batches[i], "skipped");
-            results[i] = "deduped";
-            continue;
-          }
-          if (isTrivial[i]) {
-            options.onProgress(i, batches.length, batches[i], "skipped");
-            results[i] = "trivial";
-            continue;
-          }
-          options.onProgress(i, batches.length, batches[i], "start");
-          const r = await summarizeBatch(batches[i], currentConfig.value, ctx, {
-            signal,
-            controller: fallbackController,
-            onTextProgress: (receivedChars) => {
-              reportBatchTextProgress(i, batches.length, batches[i], receivedChars);
-            },
-          });
-          results[i] = r;
-          options.onProgress(i, batches.length, batches[i], r ? "done" : "skipped");
-        }
-      } else {
-        // Mark all trivial + fully-deduped slots up front, then call
-        // summarizeBatches with only the remaining batches (parallel — one
-        // LLM call each).
-        for (let i = 0; i < batches.length; i++) {
-          if (isFullyDeduped[i]) results[i] = "deduped";
-          else if (isTrivial[i]) results[i] = "trivial";
-        }
-        if (nonTrivialIndices.length > 0) {
-          const nonTrivialBatches = nonTrivialIndices.map((i) => batches[i]);
-          const ntResults = await summarizeBatches(nonTrivialBatches, currentConfig.value, ctx, {
-            onBatchTextProgress: (ntIndex, _ntTotal, batch, receivedChars) => {
-              const origIndex = nonTrivialIndices[ntIndex];
-              reportBatchTextProgress(origIndex, batches.length, batch, receivedChars);
-            },
-            signal,
-            controller: fallbackController,
-          });
-          for (let k = 0; k < nonTrivialIndices.length; k++) {
-            results[nonTrivialIndices[k]] = ntResults[k];
-          }
+      for (let i = 0; i < batches.length; i++) {
+        if (isFullyDeduped[i]) results[i] = "deduped";
+        else if (isTrivial[i]) results[i] = "trivial";
+      }
+      if (nonTrivialIndices.length > 0) {
+        const nonTrivialBatches = nonTrivialIndices.map((i) => batches[i]);
+        const ntResults = await summarizeBatches(nonTrivialBatches, currentConfig.value, ctx, {
+          signal,
+          controller: fallbackController,
+        });
+        for (let k = 0; k < nonTrivialIndices.length; k++) {
+          results[nonTrivialIndices[k]] = ntResults[k];
         }
       }
 
@@ -568,18 +495,9 @@ export default function (pi: ExtensionAPI) {
             // ignores `display`) while suppressing the full markdown block from Pi's
             // main window; rebuild keys on customType, not display.
             const batchOccurrenceKeys = batch.toolCalls.map((tc) => occKey(tc.toolCallId, tc.resultTimestamp));
-            if (delivery === "runtime") {
-              pi.sendMessage(
-                { customType: CUSTOM_TYPE_SUMMARY, content: summaryText, display: false, details: batchDetails },
-                { deliverAs: "steer" }
-              );
-              indexer.registerSummaryRefs(summaryRefs);
-              indexer.addBatch(batch, (type, data) => pi.appendEntry(type, data));
-            } else {
-              appendSummaryMessage(summaryText, batchDetails);
-              indexer.registerSummaryRefs(summaryRefs);
-              indexer.addBatch(batch, appendEntry!);
-            }
+            appendSummaryMessage(summaryText, batchDetails);
+            indexer.registerSummaryRefs(summaryRefs);
+            indexer.addBatch(batch, appendEntry);
             // Keep the in-memory summary-body registry current so chain compression
             // can build synthetic chain messages without rescanning session entries.
             indexer.registerSummaryBody(batchOccurrenceKeys, summaryText);
@@ -646,13 +564,6 @@ export default function (pi: ExtensionAPI) {
               ? "skipped-deduped"
               : "skipped-trivial";
 
-      // Projected session branch (message + custom_message entries) for the chain-compression block below.
-      // Only materialized when chain compression is enabled.
-      let branchMessages: any[] | undefined;
-      if (currentConfig.value.chainCompression.enabled) {
-        branchMessages = projectBranchMessages(ctx.sessionManager.getBranch());
-      }
-
       const frontierSnapshot: PruneFrontier = {
         lastAttemptedToolCallId: lastTC.toolCallId,
         lastAttemptedToolName: lastTC.toolName,
@@ -666,18 +577,12 @@ export default function (pi: ExtensionAPI) {
       };
 
       try {
-        if (delivery === "runtime") {
-          frontier.advance(frontierSnapshot);
-          frontier.persist(pi);
-          statsAccum.persist(pi);
-        } else {
-          frontier.advance(frontierSnapshot);
-          appendEntry!(CUSTOM_TYPE_FRONTIER, frontierSnapshot);
-          try {
-            appendEntry!(CUSTOM_TYPE_STATS, statsAccum.getStats());
-          } catch {
-            // Ignore stats persistence failures; the prune result and frontier are the contract.
-          }
+        frontier.advance(frontierSnapshot);
+        appendEntry(CUSTOM_TYPE_FRONTIER, frontierSnapshot);
+        try {
+          appendEntry(CUSTOM_TYPE_STATS, statsAccum.getStats());
+        } catch {
+          // Ignore stats persistence failures; the prune result and frontier are the contract.
         }
       } catch (err) {
         // Batches were summarized/persisted before the frontier/stats write failed;
@@ -693,111 +598,62 @@ export default function (pi: ExtensionAPI) {
       // Chain compression — compress closed chains beyond the rolling window.
       // Runs after the per-batch summarization so summaryBodies are up to date.
       // Non-fatal: a failure here does not roll back the successful summarization.
-      if (currentConfig.value.chainCompression.enabled) {
-        const committedEntries: ChainCompressionEntry[] = [];
-        let compressionSucceeded = false;
-        try {
-          // branchMessages was unwrapped once above, gated on chainCompression.enabled.
-          const detectionMessages = branchMessages!;
-          const chains = detectChains(detectionMessages, protectionPredicate);
-          const inGrace = inGraceRecoveryToolCallIds(branchMessages!, currentConfig.value.recoveryGraceTurns);
-          await compressEligible(
-            chains,
-            currentConfig.value.chainCompression.rollingWindow,
-            {
-              indexer,
-              blockRefs,
-              appendEntry: persistAlias,
-              now: () => Date.now(),
-              fuseRange: makeFuseRange(ctx, signal),
-              signal,
-              messages: detectionMessages,
-              diagnostics,
-              structuralSkips,
-              onEntryCommitted: (entry) => committedEntries.push(entry),
-              backfill: {
-                spillThreshold: currentConfig.value.spillThreshold,
-                spillPreviewBytes: currentConfig.value.spillPreviewBytes,
-                sessionDir: ctx.sessionManager.getSessionDir(),
-                sessionId: ctx.sessionManager.getSessionId(),
-              },
+      const committedEntries: ChainCompressionEntry[] = [];
+      let compressionSucceeded = false;
+      try {
+        const branchMessages = projectBranchMessages(ctx.sessionManager.getBranch());
+        const chains = detectChains(branchMessages, protectionPredicate);
+        const inGrace = inGraceRecoveryToolCallIds(branchMessages, INTERNAL_DEFAULTS.recoveryGraceTurns);
+        await compressEligible(
+          chains,
+          INTERNAL_DEFAULTS.chainCompression.rollingWindow,
+          {
+            indexer,
+            blockRefs,
+            appendEntry,
+            now: () => Date.now(),
+            fuseRange: makeFuseRange(ctx, signal),
+            signal,
+            messages: branchMessages,
+            diagnostics,
+            structuralSkips,
+            onEntryCommitted: (entry) => committedEntries.push(entry),
+            backfill: {
+              spillThreshold: INTERNAL_DEFAULTS.spillThreshold,
+              spillPreviewBytes: INTERNAL_DEFAULTS.spillPreviewBytes,
+              sessionDir: ctx.sessionManager.getSessionDir(),
+              sessionId: ctx.sessionManager.getSessionId(),
             },
-            inGrace,
-            currentConfig.value.chainCompression.minBatchChains ?? DEFAULT_CONFIG.chainCompression.minBatchChains,
-          );
-          compressionSucceeded = true;
-        } catch (err) {
-          if (!isStaleContextError(err)) {
-            safeNotify(ctx, `pruner: chain compression failed: ${errorMessage(err)}`, "warning");
-          }
-        } finally {
-          if (committedEntries.length > 0) {
-            lowerFloor(supersede, earliestChainStart(committedEntries));
-            statsAccum.addChainsCompressed(committedEntries.length);
-            if (!signal.aborted) {
-              try {
-                statsAccum.persist(pi);
-                emitExternalCost(pi, statsAccum);
-                if (compressionSucceeded) {
-                  safeNotify(
-                    ctx,
-                    `pruner: compressed ${committedEntries.length} chain${committedEntries.length === 1 ? "" : "s"} (${committedEntries.map((e) => e.blockId).join(", ")})`,
-                    "info",
-                  );
-                }
-              } catch (err) {
-                if (!isStaleContextError(err)) {
-                  safeNotify(ctx, `pruner: chain compression reporting failed: ${errorMessage(err)}`, "warning");
-                }
+          },
+          inGrace,
+          INTERNAL_DEFAULTS.chainCompression.minBatchChains,
+        );
+        compressionSucceeded = true;
+      } catch (err) {
+        if (!isStaleContextError(err)) {
+          safeNotify(ctx, `pruner: chain compression failed: ${errorMessage(err)}`, "warning");
+        }
+      } finally {
+        if (committedEntries.length > 0) {
+          lowerFloor(supersede, earliestChainStart(committedEntries));
+          statsAccum.addChainsCompressed(committedEntries.length);
+          if (!signal.aborted) {
+            try {
+              statsAccum.persist(pi);
+              emitExternalCost(pi, statsAccum);
+              if (compressionSucceeded) {
+                safeNotify(
+                  ctx,
+                  `pruner: compressed ${committedEntries.length} chain${committedEntries.length === 1 ? "" : "s"} (${committedEntries.map((e) => e.blockId).join(", ")})`,
+                  "info",
+                );
+              }
+            } catch (err) {
+              if (!isStaleContextError(err)) {
+                safeNotify(ctx, `pruner: chain compression reporting failed: ${errorMessage(err)}`, "warning");
               }
             }
           }
-        }
-      }
-
-      // Notify about any batches that were skipped — either oversized or
-      // trivial. Neither is an error: the pruner correctly chose not to grow
-      // context (oversized) or to skip the LLM call entirely (trivial). Both
-      // are silenced by `quietOversizedSkips`, which acts as a single
-      // "quiet all non-error skips" toggle.
-      if (!currentConfig.value.quietOversizedSkips) {
-        for (const batch of oversizedBatches) {
-          const batchRaw = batch.toolCalls.reduce((s, tc) => s + tc.resultText.length, 0);
-          const slot = results[batches.indexOf(batch)];
-          const batchSummaryLen = slot && slot !== "trivial" && slot !== "deduped" ? slot.summaryText.length : 0;
-          safeNotify(
-            ctx,
-            `pruner: skipped pruning turn ${batch.turnIndex} (${batch.toolCalls.length} tool call${batch.toolCalls.length === 1 ? "" : "s"}) — summary was ${batchSummaryLen} chars vs ${batchRaw} raw chars; frontier advanced past this range`,
-            "info"
-          );
-        }
-        for (const batch of trivialBatches) {
-          const batchRaw = batch.toolCalls.reduce((s, tc) => s + tc.resultText.length, 0);
-          safeNotify(
-            ctx,
-            `pruner: skipped pruning turn ${batch.turnIndex} (${batch.toolCalls.length} tool call${batch.toolCalls.length === 1 ? "" : "s"}) — only ${batchRaw} raw chars (< minBatchChars=${minChars}); no LLM call made; frontier advanced past this range`,
-            "info"
-          );
-        }
-        for (const batch of dedupedBatches) {
-          const idx = batches.indexOf(batch);
-          const n = dedupedPerBatch[idx].toolCalls.length;
-          const chars = dedupedPerBatch[idx].rawChars;
-          safeNotify(
-            ctx,
-            `pruner: deduplicated ${n} tool call${n === 1 ? "" : "s"} (turn ${batch.turnIndex}, ${chars} raw chars) against earlier prunes; no LLM call made; frontier advanced past this range`,
-            "info"
-          );
-        }
-        if (totalDedupedCount > 0 && dedupedBatches.length === 0) {
-          // Partial-dedup case: some tool calls were dedup'd but the rest
-          // of the batch went through the summarizer. Surface a single
-          // aggregate notification so users see the savings.
-          safeNotify(
-            ctx,
-            `pruner: deduplicated ${totalDedupedCount} tool call${totalDedupedCount === 1 ? "" : "s"} against earlier prunes (no LLM call for those); remaining tool calls were summarized normally.`,
-            "info"
-          );
         }
       }
 
@@ -850,8 +706,17 @@ export default function (pi: ExtensionAPI) {
 
   // ── session_start: restore config + index + stats ────────────────────────────────
   pi.on("session_start", async (_event, ctx) => {
-    // Load config from <agent-dir>/settings.json `contextPrune` key (honors PI_CODING_AGENT_DIR)
-    currentConfig.value = await loadConfig();
+    const { config, readNamespace, unknownKeys } = await loadConfigWithNotices();
+    currentConfig.value = config;
+    // ctx.hasUI is also true in RPC mode; these notices are for terminal sessions only.
+    if (ctx.mode === "tui") {
+      if (readNamespace === LEGACY_SETTINGS_KEY) {
+        safeNotify(ctx, `pi-condense: "${LEGACY_SETTINGS_KEY}" in settings.json is deprecated; rename it to "${SETTINGS_KEY}".`, "warning");
+      }
+      if (unknownKeys.length > 0) {
+        safeNotify(ctx, `pi-condense: ignoring unknown settings under "${readNamespace}": ${unknownKeys.join(", ")}`, "warning");
+      }
+    }
 
     // Rebuild in-memory index from persisted session entries
     indexer.reconstructFromSession(ctx);
@@ -982,9 +847,9 @@ export default function (pi: ExtensionAPI) {
           batch: filtered,
           indexer,
           config: {
-            spillThreshold: currentConfig.value.spillThreshold,
-            spillPreviewBytes: currentConfig.value.spillPreviewBytes,
-            dedupByContentHash: currentConfig.value.dedupByContentHash,
+            spillThreshold: INTERNAL_DEFAULTS.spillThreshold,
+            spillPreviewBytes: INTERNAL_DEFAULTS.spillPreviewBytes,
+            dedupByContentHash: INTERNAL_DEFAULTS.dedupByContentHash,
           },
           sessionDir: ctx.sessionManager.getSessionDir(),
           sessionId: ctx.sessionManager.getSessionId(),
@@ -1001,12 +866,11 @@ export default function (pi: ExtensionAPI) {
 
         // Let the user know a batch is queued
         const n = pendingBatches.length;
-        const trigger = currentConfig.value.pruneOn === "on-demand" ? "/pruner now" : "the agent's final reply";
         if (currentConfig.value.showPruneStatusLine) {
           setPruneStatusWidget(ctx, currentConfig.value, `prune: ${n} pending`);
           safeNotify(
             ctx,
-            `pruner: ${n} turn${n === 1 ? "" : "s"} queued — will summarize after ${trigger}`,
+            `pruner: ${n} turn${n === 1 ? "" : "s"} queued — will summarize after the agent's final reply`,
             "info"
           );
         }
@@ -1019,9 +883,9 @@ export default function (pi: ExtensionAPI) {
     // the gate below must still run.
     if (!pushedBatch && !rearmedPending) return;
 
-    // Token-budget auto-flush: an additional, mode-independent trigger. When context
-    // usage crosses autoBudgetThreshold, compact the queued batches now instead of
-    // waiting for this mode's flush boundary. The pendingBatches.length-or-rearmed
+    // Token-budget auto-flush: an additional trigger. When context usage crosses
+    // autoBudgetThreshold, compact the queued batches now instead of waiting for
+    // the run to settle. The pendingBatches.length-or-rearmed
     // guard makes an already-drained, non-rearmed queue a no-op.
     const usage = ctx.getContextUsage?.();
     const budgetHit = shouldBudgetFlush(usage, currentConfig.value.autoBudgetThreshold);
@@ -1051,13 +915,10 @@ export default function (pi: ExtensionAPI) {
         "info",
       );
       await flushPending(ctx, {
-        delivery: "session",
         trigger: n === 0 ? "rearmed" : budgetHit ? "budget" : deltaHit ? "delta" : "frontier-gap",
       });
     }
   });
-
-  const flushesAutomatically = () => currentConfig.value.enabled && currentConfig.value.pruneOn !== "on-demand";
 
   // Drops the armed final flush: clears the delay, or aborts the summarizer call
   // in flight. Returns the running flush, if any, for callers that must see it
@@ -1081,19 +942,19 @@ export default function (pi: ExtensionAPI) {
   // Multi-prompt print/SDK hosts flush at the next prompt (before_agent_start) or on the turn_end triggers.
   pi.on("agent_settled", async (_event, ctx) => {
     cancelSettledFlush();
-    if (!flushesAutomatically()) return;
+    if (!currentConfig.value.enabled) return;
     if (ctx.hasUI === false) return;
     const n = pendingBatches.length;
     if (n === 0 && !rearmedPending) return;
     const armed: NonNullable<typeof settledFlush> = { abort: new AbortController() };
     armed.timer = setTimeout(() => {
       armed.timer = undefined;
-      // /pruner can turn automatic flushing off during the delay.
-      if (!flushesAutomatically()) {
+      // /pruner off can land during the delay.
+      if (!currentConfig.value.enabled) {
         if (settledFlush === armed) settledFlush = undefined;
         return;
       }
-      armed.promise = flushPending(ctx, { delivery: "session", trigger: n === 0 ? "rearmed" : "settled", signal: armed.abort.signal })
+      armed.promise = flushPending(ctx, { trigger: n === 0 ? "rearmed" : "settled", signal: armed.abort.signal })
         .then(
           () => undefined,
           (err) => {
@@ -1114,7 +975,7 @@ export default function (pi: ExtensionAPI) {
   // the prompt only until it finishes; batches it left pending
   // wait for the next trigger rather than a retry that would double the wait. A
   // prompt that beats the delay, or finds recovered work in a UI session, flushes
-  // here with session delivery: summaries land in the session before this run's
+  // here: summaries land in the session before this run's
   // first `context` event. No-UI sessions wait for a run to queue new batches.
   pi.on("input", (event) => {
     inputSource = event.source;
@@ -1128,24 +989,24 @@ export default function (pi: ExtensionAPI) {
     } else {
       cancelSettledFlush();
       const n = pendingBatches.length;
-      if (flushesAutomatically() && !isFlushing && (n > 0 || (rearmedPending && ctx.hasUI !== false))) {
-        await flushPending(ctx, { delivery: "session", trigger: n === 0 ? "rearmed" : "next-prompt" });
+      if (currentConfig.value.enabled && !isFlushing && (n > 0 || (rearmedPending && ctx.hasUI !== false))) {
+        await flushPending(ctx, { trigger: n === 0 ? "rearmed" : "next-prompt" });
       }
     }
     if (event.messageType !== "user" || (source !== "interactive" && source !== "rpc")) return;
     if (sessionEnd.signal.aborted) return;
-    if (!flushesAutomatically() || !currentConfig.value.chainCompression.enabled || isFlushing) return;
+    if (!currentConfig.value.enabled || isFlushing) return;
     const branch = ctx.sessionManager.getBranch();
     if (!idleCleanupDue({
       branch,
       now: Date.now(),
-      thresholdMinutes: currentConfig.value.chainCompression.idleCleanupMinutes ?? DEFAULT_CONFIG.chainCompression.idleCleanupMinutes,
+      thresholdMinutes: INTERNAL_DEFAULTS.chainCompression.idleCleanupMinutes,
       declaredLifetimeMs: ctx.model ? getPromptCacheTtlMs(ctx.model, undefined) : undefined,
     })) return;
     const pauseKey = String(lastCacheRefreshMs(branch));
     try {
       activateClosedChainSuperseded(projectBranchMessages(branch), supersede, protectionPredicate);
-      await compactChains(ctx, { idle: true });
+      await compactChains(ctx);
     } catch (err) {
       diagnostics.report("idle-cleanup-failed", pauseKey, errorMessage(err));
     }
@@ -1209,10 +1070,10 @@ export default function (pi: ExtensionAPI) {
     const result = pruneMessages(
       messages,
       indexer,
-      currentConfig.value.chainCompression,
-      currentConfig.value.purgeErrors,
+      INTERNAL_DEFAULTS.chainCompression,
+      INTERNAL_DEFAULTS.purgeErrors,
       currentConfig.value,
-      currentConfig.value.recoveryGraceTurns,
+      INTERNAL_DEFAULTS.recoveryGraceTurns,
       diagnostics,
       { state: supersede, isProtected: protectionPredicate },
     );
@@ -1237,15 +1098,15 @@ export default function (pi: ExtensionAPI) {
   // ── Register context_tree_query tool ──────────────────────────────────────
   registerQueryTool(pi, indexer);
 
-  // ── Register /pruner command + summary message renderer ────────────
-  const compactChains = async (ctx: any, { idle = false }: { idle?: boolean } = {}) => {
+  // ── Idle cleanup: compress every closed chain without an LLM call ──────────
+  const compactChains = async (ctx: any): Promise<void> => {
     // The final flush compresses chains too. Let one in flight finish and drop
     // one still in its delay, so the two never compress the same chain.
     await settledFlush?.promise;
     cancelSettledFlush();
     const branchMessages = projectBranchMessages(ctx.sessionManager.getBranch());
     const chains = detectChains(branchMessages, protectionPredicate);
-    const inGrace = inGraceRecoveryToolCallIds(branchMessages, currentConfig.value.recoveryGraceTurns);
+    const inGrace = inGraceRecoveryToolCallIds(branchMessages, INTERNAL_DEFAULTS.recoveryGraceTurns);
     const committedEntries: ChainCompressionEntry[] = [];
     let result: Awaited<ReturnType<typeof compressEligible>>;
     try {
@@ -1257,15 +1118,14 @@ export default function (pi: ExtensionAPI) {
           blockRefs,
           appendEntry: (type: string, data: unknown) => pi.appendEntry(type, data),
           now: () => Date.now(),
-          fuseRange: idle ? undefined : makeFuseRange(ctx),
-          literalSummary: idle,
+          literalSummary: true,
           messages: branchMessages,
           diagnostics,
           structuralSkips,
           onEntryCommitted: (entry) => committedEntries.push(entry),
           backfill: {
-            spillThreshold: currentConfig.value.spillThreshold,
-            spillPreviewBytes: currentConfig.value.spillPreviewBytes,
+            spillThreshold: INTERNAL_DEFAULTS.spillThreshold,
+            spillPreviewBytes: INTERNAL_DEFAULTS.spillPreviewBytes,
             sessionDir: ctx.sessionManager.getSessionDir(),
             sessionId: ctx.sessionManager.getSessionId(),
           },
@@ -1274,7 +1134,6 @@ export default function (pi: ExtensionAPI) {
       );
     } catch (err) {
       if (committedEntries.length > 0) {
-        if (!idle) lowerFloor(supersede, earliestChainStart(committedEntries));
         statsAccum.addChainsCompressed(committedEntries.length);
         try {
           statsAccum.persist(pi);
@@ -1286,23 +1145,18 @@ export default function (pi: ExtensionAPI) {
       throw err;
     }
     if (result.compressedEntries.length > 0) {
-      if (!idle) lowerFloor(supersede, earliestChainStart(result.compressedEntries));
       statsAccum.addChainsCompressed(result.compressedEntries.length);
       statsAccum.persist(pi);
       emitExternalCost(pi, statsAccum);
     }
-    return { compressedEntries: result.compressedEntries, skipped: result.skipped.filter((s) => s.reason === "no-summary").length };
   };
 
+  // ── Register /pruner command + summary message renderer ────────────
   registerCommands(
     pi,
     currentConfig,
-    flushPending,
-    capturePendingBatches,
     () => statsAccum.getStats(),
     () => statsAccum.getLiveReclaim(),
-    indexer,
-    compactChains,
     () => diagnostics.counts(),
     (ctx: any) => computeMetricsSnapshot(ctx) ?? EMPTY_METRICS_SNAPSHOT,
     () => rearmedPending,

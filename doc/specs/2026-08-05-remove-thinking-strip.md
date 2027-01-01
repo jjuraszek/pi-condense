@@ -1,5 +1,6 @@
 # Remove the thinking strip
 
+> **Superseded by:** [doc/specs/2027-01-01-gh-51-condense-namespace-automatic-controls.md](./2027-01-01-gh-51-condense-namespace-automatic-controls.md) - Scope (backward compatibility for unrecognized thinkingStrip key), Testing (settings.json round-trip of contextPrune.thinkingStrip)
 Supersedes: [doc/specs/2026-08-04-thinking-strip-flush-gated.md](./2026-08-04-thinking-strip-flush-gated.md) - fully.
 
 ## Context

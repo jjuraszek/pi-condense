@@ -2,6 +2,22 @@ import { expect } from "bun:test";
 import { sweepOrphanToolResults } from "./orphan-sweep.js";
 import { pruneMessages } from "./pruner.js";
 import { DiagnosticSink } from "./diagnostics.js";
+import { type ChainCompressionConfig, INTERNAL_DEFAULTS } from "./types.js";
+
+/**
+ * Changes the fixed tuning values index.ts reads, so a small fixture can cross
+ * a threshold meant for real sessions. Call the returned function to undo it.
+ */
+export function overrideInternalDefaults(overrides: {
+  minBatchChars?: number;
+  chainCompression?: Partial<ChainCompressionConfig>;
+}): () => void {
+  const original = { ...INTERNAL_DEFAULTS };
+  Object.assign(INTERNAL_DEFAULTS, overrides, {
+    chainCompression: { ...original.chainCompression, ...overrides.chainCompression },
+  });
+  return () => void Object.assign(INTERNAL_DEFAULTS, original);
+}
 
 /** Shared by chain-range-prune.test.ts and id-collision.integration.test.ts. */
 export function expectNoOrphanToolResults(messages: any[]): void {

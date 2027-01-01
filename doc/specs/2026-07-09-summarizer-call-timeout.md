@@ -1,6 +1,8 @@
 # Summarizer call timeout (idle + ceiling)
 
 > **Superseded by:** [doc/specs/2026-10-22-gh-21-summarizer-idle-timeout-notice-reason.md](./2026-10-22-gh-21-summarizer-idle-timeout-notice-reason.md) - the 20s idle default in the Defaults table and the "Fallback rescue" scope note (a rescued timeout reported solely as the generic fallback-entry warning)
+> **Superseded by:** [doc/specs/2027-01-01-gh-51-condense-namespace-automatic-controls.md](./2027-01-01-gh-51-condense-namespace-automatic-controls.md) - Idea (configurable and 0-disable), Config, Normalization, Commands / UI, Error handling and edge cases (0-disable)
+> **Superseded by:** [doc/specs/2027-01-01-gh-51-condense-namespace-automatic-controls.md](./2027-01-01-gh-51-condense-namespace-automatic-controls.md) - runOnce (src/summarizer.ts) - reading timeout budgets from config
 
 Date: 2026-07-09
 Status: proposed

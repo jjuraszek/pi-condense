@@ -1,6 +1,7 @@
 # Oversized tool-result spill + budget-delta flush
 
 > **Superseded by:** [doc/specs/2026-09-02-gh-14-spill-filename-cap.md](./2026-09-02-gh-14-spill-filename-cap.md) - sidecar filename derivation and filename-collision handling
+> **Superseded by:** [doc/specs/2027-01-01-gh-51-condense-namespace-automatic-controls.md](./2027-01-01-gh-51-condense-namespace-automatic-controls.md) - Config (spillThreshold and spillPreviewBytes)
 
 Date: 2026-06-02
 Branch/worktree: `oversized-output-spill`

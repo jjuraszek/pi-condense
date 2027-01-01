@@ -3,6 +3,7 @@
 > **Superseded by:** [doc/specs/2026-09-07-protected-path-supersede.md](./2026-09-07-protected-path-supersede.md) - "Oversized protected read: stays verbatim in context forever" edge case only (now: until a newer read of the same path)
 
 > **Superseded by:** [doc/specs/2026-11-08-gh-27-codemode-nested-protection.md](./2026-11-08-gh-27-codemode-nested-protection.md) - "Defaults and matching" (the "Matched argument: `args.path` only" row) and "Wiring" (the "toolResult fallback stays name-only" clause) only; `isProtected` now also matches the result's recorded nested calls
+> **Superseded by:** [doc/specs/2027-01-01-gh-51-condense-namespace-automatic-controls.md](./2027-01-01-gh-51-condense-namespace-automatic-controls.md) - Defaults and matching (Kill switch contextPrune/spread and /pruner protected-paths command), Config plumbing (src/config.ts spread and src/commands.ts protected-paths subcommand)
 
 GitHub issue: [#1](https://github.com/jjuraszek/pi-context-prune/issues/1)
 

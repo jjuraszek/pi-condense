@@ -7,6 +7,19 @@ Published to npm as [`pi-condense`](https://www.npmjs.com/package/pi-condense) (
 Pushing a `vX.Y.Z` tag triggers `.github/workflows/release.yml`, which runs the tests and
 publishes via OIDC trusted publishing. See `.agents/skills/release/SKILL.md`.
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking: rename `contextPrune` to `condense` in `settings.json` and in subagent overrides.** When a parent defines `condense`, pi-condense silently ignores a child's `contextPrune` override. It reads `contextPrune` only when `condense` is absent, never merges the two blocks and saves only to `condense`. (#51)
+- pi-condense keeps only the [10 supported settings](doc/configuration.md). It strips unknown and removed keys from the active block on load and omits them on save. Only the TUI warns about the deprecated fallback and lists all ignored keys in one separate warning per load. (#51)
+- Pruning runs automatically whenever enabled. The `eval/` harness now flushes pending work automatically before the probe's first model request. (#51)
+
+### Removed
+
+- **Breaking: removed manual mode (`pruneOn: "on-demand"`), `/pruner now`, `/pruner compact` and `/pruner tree` (`src/tree-browser.ts`).** The `/pruner` picker retains seven subcommands: `on`, `off`, `status`, `stats`, `model`, `help` and `settings`, which opens the settings overlay. (#51)
+- Removed `batchingMode` and `quietOversizedSkips`. Batches always use `agent-message` grouping, and trivial, deduplicated and oversized skips never send info notifications. The 13 internal tuning knobs are no longer configurable; their mechanisms run at their previous defaults. (#51)
+
 ## [2.19.1] - 2026-12-16
 
 ### Fixed

@@ -1,5 +1,5 @@
 import { describe, it, expect, mock } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -9,7 +9,7 @@ import { join } from "node:path";
 process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-condense-commands-test-"));
 
 import { pruneStatusText, setPruneStatusWidget, registerCommands } from "./commands.js";
-import { settingsPath, loadConfig } from "./config.js";
+import { settingsPath } from "./config.js";
 import type { ContextPruneConfig, ContextMetricsSnapshot, SummarizerStats } from "./types.js";
 import { DEFAULT_CONFIG } from "./types.js";
 import { Container, SettingsList } from "@earendil-works/pi-tui";
@@ -34,27 +34,19 @@ function captureStatus(
 // with all injected collaborators stubbed. This is the seam for exercising
 // /pruner subcommands without booting the full index.ts extension.
 function setupPrunerCommand(overrides: {
-  capturePendingBatches?: () => any[];
-  flushPending?: (ctx: any, options?: any) => Promise<any>;
   getRearmed?: () => boolean;
   getContextMetrics?: (ctx: any) => ContextMetricsSnapshot;
   save?: (config: ContextPruneConfig) => Promise<void>;
 } = {}) {
   let handler: (args: string, ctx: any) => Promise<void>;
+  let complete: (prefix: string) => { value: string }[];
   const notifications: { message: string; type?: string }[] = [];
-  const flushCalls: any[] = [];
   let overlay: Container & { handleInput(data: string): void };
 
-  const flushPending =
-    overrides.flushPending ??
-    (async (_ctx: any, options?: any) => {
-      flushCalls.push(options);
-      return { ok: false, reason: "empty" };
-    });
-
   const pi: any = {
-    registerCommand(_name: string, spec: { handler: (args: string, ctx: any) => Promise<void> }) {
+    registerCommand(_name: string, spec: { handler: typeof handler; getArgumentCompletions: typeof complete }) {
       handler = spec.handler;
+      complete = spec.getArgumentCompletions;
     },
     registerMessageRenderer() {},
   };
@@ -64,12 +56,8 @@ function setupPrunerCommand(overrides: {
   registerCommands(
     pi,
     currentConfig,
-    flushPending,
-    overrides.capturePendingBatches ?? (() => []),
     () => ({ callCount: 0, totalInputTokens: 0, totalOutputTokens: 0, totalCost: 0 } as SummarizerStats),
     () => undefined,
-    {} as any,
-    async () => ({ compressedEntries: [], skipped: 0 }),
     undefined,
     overrides.getContextMetrics,
     overrides.getRearmed,
@@ -91,115 +79,131 @@ function setupPrunerCommand(overrides: {
 
   return {
     run: (args: string) => handler(args, ctx),
+    completions: () => complete("").map((item) => item.value),
     notifications,
-    flushCalls,
     currentConfig,
     get overlay() { return overlay; },
   };
 }
 
-describe("/pruner settings descriptions", () => {
+const RETAINED_SUBCOMMANDS = ["help", "model", "off", "on", "settings", "stats", "status"];
+const MANUAL_SUBCOMMANDS = ["now", "compact", "tree", "prune-on"];
+const KNOB_SUBCOMMANDS = ["min-batch-chars", "recovery-grace", "dedup"];
+const FILE_ONLY_SUBCOMMANDS = ["batching", "thinking", "protected-tools", "protected-paths"];
+const RETIRED_SUBCOMMANDS = [...MANUAL_SUBCOMMANDS, ...KNOB_SUBCOMMANDS, ...FILE_ONLY_SUBCOMMANDS];
+const RETAINED_SETTINGS = [
+  "enabled", "showPruneStatusLine", "summarizerModel", "summarizerThinking", "protectedTools", "protectedPaths",
+  "frontierGapThresholdTokens", "autoBudgetThreshold", "budgetTurnDelta", "maxImagesPerRequest",
+];
+const RETIRED_SETTINGS = [
+  "pruneOn", "batchingMode", "quietOversizedSkips", "minBatchChars", "dedupByContentHash", "recoveryGraceTurns",
+  "spillThreshold", "spillPreviewBytes", "summarizerIdleTimeoutMs", "summarizerMaxTimeoutMs", "purgeErrors",
+  "chainCompression",
+];
+const USER_DOCS = ["README.md", "doc/configuration.md"];
+const readDoc = (path: string) => readFileSync(join(import.meta.dir, "..", path), "utf-8");
+
+async function openSettings(save: (config: ContextPruneConfig) => Promise<void> = async () => {}) {
   initTheme("dark");
+  const harness = setupPrunerCommand({ save });
+  await harness.run("settings");
+  const list = harness.overlay.children.find((child) => child instanceof SettingsList) as SettingsList;
+  const ids = (list as unknown as { items: { id: string }[] }).items.map((item) => item.id);
+  return { harness, list, ids };
+}
 
-  it.each([
-    ["purgeErrorsEnabled", "Argument purge", "Shrink long strings in summarized calls when their results are stubbed in the same render, and in errored calls after the error cooldown, keeping argument shape."],
-    ["purgeErrorsCooldown", "Error purge cooldown (turns)", "Wait this many turns after a tool error before purging its argument body."],
-    ["purgeErrorsMinArgChars", "Argument purge min arg chars", "Only purge summarized or errored argument bodies at least this many chars."],
-    ["protectedPaths", "Protected paths", "reads made inside codemode scripts"],
-    ["chainCompressionIdleCleanupMinutes", "Idle cleanup (minutes)", "first human prompt after this many idle minutes"],
-  ])("describes %s through the settings overlay", async (id, label, description) => {
-    const harness = setupPrunerCommand({ save: async () => {} });
-    await harness.run("settings");
-    const list = harness.overlay.children.find((child) => child instanceof SettingsList) as SettingsList;
-    list.selectItem(id);
-
-    const rendered = harness.overlay.render(400).join("\n");
-    expect(rendered).toContain(label);
-    expect(rendered).toContain(description);
-    if (id === "purgeErrorsCooldown") expect(rendered).not.toContain("same render");
-    if (id === "protectedPaths") {
-      expect(rendered).toContain("nestedCalls");
-      expect(rendered).toContain("incomplete nested-call record is kept verbatim regardless of this setting");
-      expect(rendered).toContain("Set to 'none' to disable path matching only");
-    }
+describe("automatic-only /pruner", () => {
+  it.each(MANUAL_SUBCOMMANDS)("rejects /pruner %s as unknown", async (subcommand) => {
+    const harness = setupPrunerCommand();
+    await harness.run(subcommand);
+    expect(harness.notifications.at(-1)?.message).toContain(`Unknown subcommand: "${subcommand}"`);
   });
 
-  it("cycles and saves all four idle thresholds beside the warm chain batch gate", async () => {
-    const saved: ContextPruneConfig[] = [];
-    const harness = setupPrunerCommand({ save: async (config) => { saved.push(structuredClone(config)); } });
-    const initial = structuredClone(harness.currentConfig.value);
-    await harness.run("settings");
-    const list = harness.overlay.children.find((child) => child instanceof SettingsList) as SettingsList;
-    list.selectItem("chainCompressionIdleCleanupMinutes");
-    const rendered = harness.overlay.render(400).join("\n");
-    expect(rendered.indexOf("Chain window (K)")).toBeLessThan(rendered.indexOf("Warm chain batch"));
-    expect(rendered.indexOf("Warm chain batch")).toBeLessThan(rendered.indexOf("Idle cleanup (minutes)"));
-    expect(rendered.indexOf("Idle cleanup (minutes)")).toBeLessThan(rendered.indexOf("Strip final thinking"));
-    expect(rendered).toContain("default 60");
-    expect(rendered).toContain("Currently 60 minutes.");
-
-    const cycle = [180, 480, 1440, 60];
-    for (const minutes of cycle) {
-      harness.overlay.handleInput(" ");
-      const after = harness.overlay.render(400).join("\n");
-      expect(after).toContain("default 60");
-      expect(after).toContain(`Currently ${minutes} minutes.`);
-    }
-    expect(saved).toEqual(cycle.map((idleCleanupMinutes) => ({
-      ...initial, chainCompression: { ...initial.chainCompression, idleCleanupMinutes },
-    })));
-    expect(harness.currentConfig.value).toEqual(saved.at(-1));
-  });
-
-  it("persists the shared disabled toggle and minimum using only existing purgeErrors fields", async () => {
-    const saved: ContextPruneConfig[] = [];
-    const harness = setupPrunerCommand({ save: async (config) => { saved.push(structuredClone(config)); } });
-    const initial = structuredClone(harness.currentConfig.value);
-    await harness.run("settings");
-    const list = harness.overlay.children.find((child) => child instanceof SettingsList) as SettingsList;
-
-    list.selectItem("purgeErrorsEnabled");
-    harness.overlay.handleInput(" ");
-    list.selectItem("purgeErrorsMinArgChars");
-    harness.overlay.handleInput(" ");
-
-    expect(saved).toEqual([
-      { ...initial, purgeErrors: { ...initial.purgeErrors, enabled: false } },
-      { ...initial, purgeErrors: { ...initial.purgeErrors, enabled: false, minArgChars: 1000 } },
-    ]);
-    expect(harness.currentConfig.value).toEqual(saved[1]);
+  it("ships no tree browser", () => {
+    expect(existsSync(join(import.meta.dir, "tree-browser.ts"))).toBe(false);
   });
 });
 
-describe("/pruner now (empty capture)", () => {
-  it("invokes flushPending even when nothing is pending, so a flush-metrics entry is recorded", async () => {
-    const harness = setupPrunerCommand({ capturePendingBatches: () => [] });
-    await harness.run("now");
+describe("internal tuning knobs", () => {
+  it.each(KNOB_SUBCOMMANDS)("have no /pruner %s subcommand", async (subcommand) => {
+    const harness = setupPrunerCommand();
+    await harness.run(subcommand);
+    expect(harness.notifications.at(-1)?.message).toContain(`Unknown subcommand: "${subcommand}"`);
+  });
 
-    expect(harness.flushCalls.length).toBe(1);
-    expect(harness.flushCalls[0]).toMatchObject({ previewedBatches: [], trigger: "manual" });
-    expect(harness.notifications[0]?.message).toBe("pruner: nothing pending — no batches to summarize");
+  it("have no settings overlay row", async () => {
+    const { ids } = await openSettings();
+    expect(ids.filter((id) => !RETAINED_SETTINGS.includes(id))).toEqual([]);
+  });
+});
+
+describe("retained /pruner surface", () => {
+  it("completes and explains only the retained subcommands", async () => {
+    const harness = setupPrunerCommand();
+    expect(harness.completions().sort()).toEqual(RETAINED_SUBCOMMANDS);
+    await harness.run("help");
+    const help = harness.notifications.at(-1)?.message ?? "";
+    for (const subcommand of RETAINED_SUBCOMMANDS) expect(help).toContain(`/pruner ${subcommand}`);
+    for (const subcommand of RETIRED_SUBCOMMANDS) expect(help).not.toContain(`/pruner ${subcommand}`);
+  });
+
+  it("shows the five editable controls and the two protection rows", async () => {
+    const { ids } = await openSettings();
+    expect(ids.sort()).toEqual([
+      "autoBudgetThreshold", "enabled", "protectedPaths", "protectedTools",
+      "showPruneStatusLine", "summarizerModel", "summarizerThinking",
+    ]);
+  });
+
+  it.each(["protectedTools", "protectedPaths"])("points %s at the condense block and never saves it", async (id) => {
+    const saved: ContextPruneConfig[] = [];
+    const { harness, list } = await openSettings(async (config) => { saved.push(config); });
+    list.selectItem(id);
+    harness.overlay.handleInput(" ");
+    const rendered = harness.overlay.render(400).join("\n");
+    expect(rendered).toMatch(/condense.*settings\.json/);
+    expect(rendered).not.toContain("/pruner protected-");
+    expect(saved).toEqual([]);
+  });
+});
+
+describe("namespace documentation", () => {
+  it.each(USER_DOCS)("%s names condense and the deprecated contextPrune fallback", (path) => {
+    const doc = readDoc(path);
+    expect(doc).toContain('"condense"');
+    expect(doc).toMatch(/contextPrune.*(deprecated|read-only)|(deprecated|read-only).*contextPrune/i);
+  });
+});
+
+describe("retained surface documentation", () => {
+  it.each(USER_DOCS)("%s names no retired command or setting", (path) => {
+    const doc = readDoc(path);
+    const retired = [...RETIRED_SUBCOMMANDS.map((subcommand) => `/pruner ${subcommand}`), ...RETIRED_SETTINGS];
+    expect(retired.filter((name) => doc.includes(name))).toEqual([]);
+  });
+
+  it("doc/configuration.md covers every retained command and setting", () => {
+    const doc = readDoc("doc/configuration.md");
+    const retained = [...RETAINED_SUBCOMMANDS.map((subcommand) => `/pruner ${subcommand}`), ...RETAINED_SETTINGS];
+    expect(retained.filter((name) => !doc.includes(name))).toEqual([]);
+  });
+});
+
+describe("/pruner settings descriptions", () => {
+  it("describes protectedPaths through the settings overlay", async () => {
+    const { harness, list } = await openSettings();
+    list.selectItem("protectedPaths");
+
+    const rendered = harness.overlay.render(400).join("\n");
+    expect(rendered).toContain("Protected paths");
+    expect(rendered).toContain("reads made inside codemode scripts");
+    expect(rendered).toContain("nestedCalls");
+    expect(rendered).toContain("incomplete nested-call record is kept verbatim regardless of this setting");
+    expect(rendered).toContain("Set to [] to disable path matching only");
   });
 });
 
 describe("/pruner status context block", () => {
-  it("reports the resolved 45s idle default when the setting is absent", async () => {
-    const scratchDir = mkdtempSync(join(tmpdir(), "pi-condense-idle-status-"));
-    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-    try {
-      process.env.PI_CODING_AGENT_DIR = scratchDir;
-      writeFileSync(settingsPath(), JSON.stringify({ contextPrune: { enabled: true } }));
-      const harness = setupPrunerCommand();
-      harness.currentConfig.value = await loadConfig();
-      await harness.run("status");
-      expect(harness.notifications[0]?.message).toContain("idle to:  45s");
-    } finally {
-      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
-      rmSync(scratchDir, { recursive: true, force: true });
-    }
-  });
-
   const metrics: ContextMetricsSnapshot = {
     openCycleThinkingTokens: 12000,
     largestChainSharePct: 62,
@@ -288,27 +292,6 @@ describe("setPruneStatusWidget", () => {
   });
 });
 
-describe("/pruner prune-on <mode>", () => {
-  it("sets a known mode", async () => {
-    const { run, currentConfig } = setupPrunerCommand({ save: async () => {} });
-
-    await run("prune-on on-demand");
-
-    expect(currentConfig.value.pruneOn).toBe("on-demand");
-  });
-
-  it("rejects an unknown mode and keeps the current one", async () => {
-    const { run, currentConfig, notifications } = setupPrunerCommand({ save: async () => {} });
-
-    await run("prune-on sometimes");
-
-    expect(currentConfig.value.pruneOn).toBe("agent-message");
-    expect(notifications).toEqual([
-      { message: "Invalid prune-on mode: sometimes. Use one of: agent-message, on-demand.", type: "warning" },
-    ]);
-  });
-});
-
 describe("/pruner off with a rejecting save (#15)", () => {
   it("keeps the in-memory change, notifies an error naming the settings path, and raises no unhandledRejection", async () => {
     const unhandled: unknown[] = [];
@@ -377,93 +360,3 @@ describe("diagnostic counters on the status line", () => {
     expect(text).toBe("prune: ON \u00b7 diag u2/o1/b2/i1");
   });
 });
-
-describe("warm batch gate and 60m idle default UI and docs", () => {
-  it("exposes minBatchChains=5 and idleCleanupMinutes=60 in /pruner settings and documents them in README.md, PRUNING.md, doc/configuration.md, and CHANGELOG.md", async () => {
-    const harness = setupPrunerCommand({ save: async () => {} });
-    await harness.run("settings");
-    const list = harness.overlay.children.find((child) => child instanceof SettingsList) as SettingsList;
-    list.selectItem("chainCompressionMinBatchChains");
-    const minBatchRendered = harness.overlay.render(400).join("\n");
-    expect(minBatchRendered).toContain("Warm chain batch");
-    expect(minBatchRendered.toLowerCase()).toContain("default 5");
-    expect(minBatchRendered).toContain("Currently 5.");
-
-    list.selectItem("chainCompressionIdleCleanupMinutes");
-    const idleRendered = harness.overlay.render(400).join("\n");
-    expect(idleRendered.toLowerCase()).toContain("default 60");
-    expect(idleRendered).toContain("Currently 60 minutes.");
-
-    const readme = readFileSync(join(import.meta.dir, "..", "README.md"), "utf-8");
-    const pruning = readFileSync(join(import.meta.dir, "..", "PRUNING.md"), "utf-8");
-    const configDoc = readFileSync(join(import.meta.dir, "..", "doc", "configuration.md"), "utf-8");
-    const changelog = readFileSync(join(import.meta.dir, "..", "CHANGELOG.md"), "utf-8");
-    expect(readme).toContain("chainCompression.minBatchChains");
-    expect(readme).toContain("| `chainCompression.idleCleanupMinutes` | `60` |");
-    expect(readme).toContain("already saved `180`");
-    expect(pruning).toContain("chainCompression.minBatchChains");
-    expect(pruning).toContain("default `60`");
-    expect(configDoc).toContain("`chainCompression.minBatchChains`");
-    expect(configDoc).toContain('"minBatchChains": 5');
-    expect(configDoc).toContain('"idleCleanupMinutes": 60');
-    expect(configDoc).toContain("minBatchChars");
-    expect(changelog).toContain("minBatchChains");
-    expect(changelog).toContain("idleCleanupMinutes");
-  });
-
-  it("cycles minBatchChains presets (1, 3, 5, 10, 20), refreshes descriptions onChange, and persists selection", async () => {
-    const saved: ContextPruneConfig[] = [];
-    const harness = setupPrunerCommand({ save: async (config) => { saved.push(structuredClone(config)); } });
-    const initial = structuredClone(harness.currentConfig.value);
-    await harness.run("settings");
-    const list = harness.overlay.children.find((child) => child instanceof SettingsList) as SettingsList;
-    list.selectItem("chainCompressionMinBatchChains");
-
-    const cycle = [10, 20, 1, 3, 5];
-    for (const minBatchChains of cycle) {
-      harness.overlay.handleInput(" ");
-      const rendered = harness.overlay.render(400).join("\n");
-      expect(rendered.toLowerCase()).toContain("default 5");
-      expect(rendered).toContain(`Currently ${minBatchChains}.`);
-    }
-    expect(saved).toEqual(cycle.map((minBatchChains) => ({
-      ...initial, chainCompression: { ...initial.chainCompression, minBatchChains },
-    })));
-    expect(harness.currentConfig.value).toEqual(saved.at(-1));
-  });
-
-  it("appends non-preset positive integers to minBatchChains values and cycles cleanly without silent reset", async () => {
-    const saved: ContextPruneConfig[] = [];
-    const harness = setupPrunerCommand({ save: async (config) => { saved.push(structuredClone(config)); } });
-    harness.currentConfig.value = {
-      ...harness.currentConfig.value,
-      chainCompression: { ...harness.currentConfig.value.chainCompression, minBatchChains: 7 },
-    };
-    await harness.run("settings");
-    const list = harness.overlay.children.find((child) => child instanceof SettingsList) as SettingsList;
-    list.selectItem("chainCompressionMinBatchChains");
-    const initialRendered = harness.overlay.render(400).join("\n");
-    expect(initialRendered).toContain("Warm chain batch");
-    expect(initialRendered).toContain("Currently 7.");
-    expect(saved).toEqual([]);
-
-    // Cycling from appended custom value 7 wraps to preset 1, then through 3, 5, 10, 20, and back to 7.
-    const expectedCycle = [1, 3, 5, 10, 20, 7];
-    for (const expected of expectedCycle) {
-      harness.overlay.handleInput(" ");
-      expect(harness.overlay.render(400).join("\n")).toContain(`Currently ${expected}.`);
-    }
-    expect(saved.map((c) => c.chainCompression.minBatchChains)).toEqual(expectedCycle);
-  });
-
-  it("documents /pruner compact bypassing rollingWindow and minBatchChains and /pruner now honoring minBatchChains in HELP_TEXT", async () => {
-    const harness = setupPrunerCommand({ save: async () => {} });
-    await harness.run("help");
-    const help = harness.notifications[0]?.message ?? "";
-    expect(help).toContain("/pruner compact");
-    expect(help).toContain("bypasses rollingWindow and minBatchChains");
-    expect(help).toContain("/pruner now");
-    expect(help).toContain("honors minBatchChains");
-  });
-});
-

@@ -10,13 +10,14 @@ import { SUMMARIZER_MODELS, JUDGE_MODEL, PIPELINE_SETTINGS } from "../config.js"
 import { productionArm } from "./candidate.js";
 const arms = { current: productionArm, candidate: { systemPrompt: "Test candidate prompt", serialize: (batch: Parameters<typeof serializeBatchForSummarizer>[0]) => serializeBatchForSummarizer(batch) + "\nselected_key: 9911" } };
 import { runSummarization } from "../../src/summarizer.js";
+import { INTERNAL_DEFAULTS } from "../../src/types.js";
 import { serializeBatchForSummarizer } from "../../src/batch-capture.js";
 import { ToolCallIndexer } from "../../src/indexer.js";
 import { substituteInlineRefs, formatSummaryToolCallRefs } from "../../src/summary-refs.js";
 import { assertOutsideRepo } from "./paths.js";
 
 const model = SUMMARIZER_MODELS[0];
-const text = "7319 " + "x".repeat(PIPELINE_SETTINGS.minBatchChars + 100);
+const text = "7319 " + "x".repeat(INTERNAL_DEFAULTS.minBatchChars + 100);
 function corpus() { return [{ stem: "one", session: session(text) }]; }
 function answer(text: string, stopReason = "stop") { return { role: "assistant", provider: "test", model: "test", api: "test", timestamp: 0, content: [{ type: "text", text }], stopReason, usage: { input: 11, output: 7, cacheRead: 0, cacheWrite: 0, totalTokens: 18, cost: { input: .01, output: .02, cacheRead: 0, cacheWrite: 0, total: .03 } } }; }
 function runtime(responses: any[] = [answer("7319"), answer("7319")], judgeAnswers = [answer('{"verdict":"same","reason":"Both preserve evidence."}')]) {
@@ -181,19 +182,15 @@ test("production timeout notifications classify abandoned arms without retention
     const pending = new Promise<any>(resolve => options.signal.addEventListener("abort", () => resolve(answer("", "aborted")), { once: true }));
     return { async *[Symbol.asyncIterator]() {}, result: () => pending };
   };
-  const idle = PIPELINE_SETTINGS.summarizerIdleTimeoutMs;
-  PIPELINE_SETTINGS.summarizerIdleTimeoutMs = 1;
-  try {
-    const result = await executeReplay(planReplay(corpus(), [model]), rt, arms, async () => {});
-    expect(result.exitCode).toBe(0);
-    for (const arm of [result.rows[0].current, result.rows[0].candidate]) {
-      expect(arm.outcome).toBe("unusable:timeout");
-      expect(arm.text).toBeUndefined();
-      expect(arm.attempts[0].notifications[0]).toContain("summarizer call abandoned");
-      expect(arm.attempts[0].records[0].usage?.input).toBe(11);
-    }
-    expect(result.rows[0].judge.verdict).toBe("skipped");
-  } finally { PIPELINE_SETTINGS.summarizerIdleTimeoutMs = idle; }
+  const result = await executeReplay(planReplay(corpus(), [model]), rt, arms, async () => {}, { idleTimeoutMs: 1 });
+  expect(result.exitCode).toBe(0);
+  for (const arm of [result.rows[0].current, result.rows[0].candidate]) {
+    expect(arm.outcome).toBe("unusable:timeout");
+    expect(arm.text).toBeUndefined();
+    expect(arm.attempts[0].notifications[0]).toContain("summarizer call abandoned");
+    expect(arm.attempts[0].records[0].usage?.input).toBe(11);
+  }
+  expect(result.rows[0].judge.verdict).toBe("skipped");
 });
 
 test("judge evidence preserves result lines omitted by the candidate", async () => {
@@ -245,14 +242,10 @@ test.each(["delayed", "never"])("abandoned %s provider stays owned by its attemp
     })();
     return { async *[Symbol.asyncIterator]() {}, result: () => pending };
   };
-  const idle = PIPELINE_SETTINGS.summarizerIdleTimeoutMs;
-  PIPELINE_SETTINGS.summarizerIdleTimeoutMs = 10;
-  try {
-    const result = await executeReplay(planReplay(corpus(), [model]), rt, arms, async () => {});
-    const { current, candidate } = result.rows[0];
-    expect(current.outcome).toBe("unusable:timeout");
-    expect(current.attempts[0].records).toEqual([]);
-    expect(candidate.outcome).toBe("retained");
-    expect(candidate.attempts[0].records.map(r => r.response?.text)).toEqual(["7319"]);
-  } finally { PIPELINE_SETTINGS.summarizerIdleTimeoutMs = idle; }
+  const result = await executeReplay(planReplay(corpus(), [model]), rt, arms, async () => {}, { idleTimeoutMs: 10 });
+  const { current, candidate } = result.rows[0];
+  expect(current.outcome).toBe("unusable:timeout");
+  expect(current.attempts[0].records).toEqual([]);
+  expect(candidate.outcome).toBe("retained");
+  expect(candidate.attempts[0].records.map(r => r.response?.text)).toEqual(["7319"]);
 });

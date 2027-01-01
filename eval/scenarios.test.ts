@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { PIPELINE_SETTINGS, settingsHash, stableHash, corpusHash, SUBJECT_SYSTEM_PROMPT, subjectPromptHash, SUBJECT_MODEL, SUBJECT_THINKING_LEVEL, SUMMARIZER_MODELS, JUDGE_MODEL, RUNS_PER_CASE, DEFAULT_CONCURRENCY, RETRY_POLICY, concurrency } from "./config";
 import type { Scenario } from "./scenario";
+import { INTERNAL_DEFAULTS } from "../src/types";
 
 export const scenarios: Scenario[] = await Promise.all(
   readdirSync(`${import.meta.dir}/scenarios`).filter(p => p.endsWith(".ts")).sort().map(async p => {
@@ -36,7 +37,7 @@ describe("frozen corpus", () => {
       if (turn.role === "user") { groups.push(group); group = 0; }
       if (turn.role === "result") {
         expect(turn.text.length).toBeGreaterThanOrEqual(3000);
-        expect(turn.text.length).toBeLessThan(PIPELINE_SETTINGS.spillThreshold);
+        expect(turn.text.length).toBeLessThan(INTERNAL_DEFAULTS.spillThreshold);
         results.push(turn.text);
         group += turn.text.length;
       }
@@ -46,7 +47,7 @@ describe("frozen corpus", () => {
       }
     }
     groups.push(group);
-    expect(groups.some(n => n >= PIPELINE_SETTINGS.minBatchChars * 1.5)).toBe(true);
+    expect(groups.some(n => n >= INTERNAL_DEFAULTS.minBatchChars * 1.5)).toBe(true);
     expect(new Set(results).size).toBe(results.length);
     expect(fixture.length).toBeLessThan(100000);
   });
@@ -94,19 +95,15 @@ describe("frozen corpus", () => {
     expect(() => concurrency({ EVAL_CONCURRENCY: "0" })).toThrow();
     expect(PIPELINE_SETTINGS).toEqual({
       enabled: true, showPruneStatusLine: true, summarizerModel: "", summarizerThinking: "default",
-      pruneOn: "agent-message", batchingMode: "turn", quietOversizedSkips: false,
-      minBatchChars: 2000, recoveryGraceTurns: 3, summarizerIdleTimeoutMs: 45000, summarizerMaxTimeoutMs: 180000,
       protectedTools: [], protectedPaths: ["**/skills/**/*.md", "**/gauntlet-overrides.md"],
-      chainCompression: { enabled: true, rollingWindow: 3, stripFinalAssistantThinking: true, fuseRangeSummary: true },
-      purgeErrors: { enabled: true, cooldownTurns: 2, minArgChars: 500 }, dedupByContentHash: true,
-      autoBudgetThreshold: null, spillThreshold: 65536, spillPreviewBytes: 2048,
+      autoBudgetThreshold: null,
       budgetTurnDelta: null, frontierGapThresholdTokens: null, maxImagesPerRequest: null,
     });
   });
   test("hashes sort keys, blank only summarizer, and bind corpus paths and bytes", () => {
     expect(stableHash({ b: 2, a: { d: 4, c: 3 } })).toBe(stableHash({ a: { c: 3, d: 4 }, b: 2 }));
     expect(settingsHash({ ...PIPELINE_SETTINGS, summarizerModel: "other" })).toBe(settingsHash());
-    expect(settingsHash({ ...PIPELINE_SETTINGS, minBatchChars: 2001 })).not.toBe(settingsHash());
+    expect(settingsHash({ ...PIPELINE_SETTINGS, protectedTools: ["todo"] })).not.toBe(settingsHash());
     expect(subjectPromptHash()).toBe(require("node:crypto").createHash("sha256").update(SUBJECT_SYSTEM_PROMPT).digest("hex"));
     expect(corpusHash([{ path: "b", bytes: "2" }, { path: "a", bytes: "1" }])).toBe(corpusHash([{ path: "a", bytes: "1" }, { path: "b", bytes: "2" }]));
     expect(corpusHash([{ path: "a", bytes: "1" }])).not.toBe(corpusHash([{ path: "b", bytes: "1" }]));

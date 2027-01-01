@@ -1,11 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { idleCleanupDue, lastCacheRefreshMs } from "./idle-pause.js";
-import { DEFAULT_CONFIG } from "./types.js";
+import { INTERNAL_DEFAULTS } from "./types.js";
 
 const now = Date.UTC(2026, 10, 17, 12);
 const minute = 60_000;
-const thresholdMinutes = DEFAULT_CONFIG.chainCompression.idleCleanupMinutes;
+const thresholdMinutes = INTERNAL_DEFAULTS.chainCompression.idleCleanupMinutes;
 const usage = {
   input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },

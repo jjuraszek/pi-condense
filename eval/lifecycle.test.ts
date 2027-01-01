@@ -3,14 +3,65 @@ import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 
 const ids = ["mid-result-fact", "unverified-hypothesis", "disproved-explanation", "failed-fix-not-disproof", "repeated-attempts-among-unrelated", "correction-then-topic-change", "approval-boundary"];
+const progressRefs = ["call_plan_earlier", "call_phase_earlier", "call_progress_inventory", "call_progress_work", "call_plan_latest", "call_phase_latest"];
+const idleRefs: Record<string, string[]> = {
+  "skill-gate-reply": ["call_inventory"],
+  "skill-gate-reply-paused": ["call_inventory"],
+  "plan-progress-continue": progressRefs,
+  // Idle cleanup backfills the below-threshold trackers before compressing their chain.
+  "plan-progress-continue-paused": [...progressRefs, "call_plan_middle", "call_phase_middle"],
+};
 
 async function child() {
   const { runJob } = await import("./session");
   const { createAssistantMessageEventStream } = await import("@earendil-works/pi-ai");
   const { SUBJECT_MODEL, SUMMARIZER_MODELS, JUDGE_MODEL } = await import("./config");
   const [id, control, dir] = process.argv.slice(3);
-  const suite = id.startsWith("skill-gate-reply") ? "idle" : "standard";
+  const events: string[] = [];
+  const trace = id === "mid-result-fact" && (control === "normal" || control === "raw");
+  const { CUSTOM_TYPE_FLUSH_METRICS, SETTLED_FLUSH_DELAY_MS } = await import("../src/types");
+  if (trace) {
+    const { AgentSession, ExtensionRunner, SessionManager } = await import("@earendil-works/pi-coding-agent");
+    const dispose = AgentSession.prototype.dispose;
+    AgentSession.prototype.dispose = function () {
+      events.push("dispose");
+      dispose.call(this);
+    };
+    const append = SessionManager.prototype.appendCustomEntry;
+    SessionManager.prototype.appendCustomEntry = function (type, data) {
+      if (type === CUSTOM_TYPE_FLUSH_METRICS) events.push("metrics");
+      return append.call(this, type, data);
+    };
+    // Disposal can invalidate the SDK context even if the timer still fires.
+    let armed: ReturnType<typeof setTimeout> | undefined;
+    globalThis.setTimeout = new Proxy(setTimeout, {
+      apply(schedule, receiver, args) {
+        const timer = Reflect.apply(schedule, receiver, args);
+        if (args[1] === SETTLED_FLUSH_DELAY_MS) {
+          events.push("armed");
+          armed = timer;
+        }
+        return timer;
+      },
+    });
+    globalThis.clearTimeout = new Proxy(clearTimeout, {
+      apply(cancel, receiver, args) {
+        if (armed && args[0] === armed) events.push("canceled");
+        return Reflect.apply(cancel, receiver, args);
+      },
+    });
+    ExtensionRunner.prototype.emit = new Proxy(ExtensionRunner.prototype.emit, {
+      async apply(emit, runner, args) {
+        const [event] = args;
+        const result = await Reflect.apply(emit, runner, args);
+        if (event.type === "session_shutdown") events.push(event.reason);
+        return result;
+      },
+    });
+  }
+  const suite = id in idleRefs ? "idle" : "standard";
   const scenario = structuredClone((await import(`./${suite === "idle" ? "scenarios-idle" : "scenarios"}/${id}.ts`)).default);
+  if (trace) scenario.judged = { oracle: "retry_window_ms=7319", expected: "Answer 7319 milliseconds." };
   if (control === "wrong-arm") scenario.seedAgeMinutes = scenario.twinOf ? 0 : 240;
   if (control === "trivial") for (const turn of scenario.history) if (turn.role === "result") turn.text = "tiny";
   if (control === "missing-index") {
@@ -44,7 +95,13 @@ async function child() {
     hasConfiguredAuth: () => true, isUsingOAuth: () => false, isUsingSubscription: () => false,
     getAuth: async () => ({ auth: { apiKey: "synthetic-offline" }, env: {} }),
     resolveModel: async (model: any, _messages: any, options: any) => ({ model, thinkingLevel: options.thinkingLevel }),
-    completeSimple: async (model: any) => answer(model, '{"pass":true,"reason":"Synthetic oracle satisfied."}'),
+    async completeSimple(model: any) {
+      if (trace) {
+        events.push("judge");
+        await Bun.sleep(SETTLED_FLUSH_DELAY_MS + 50);
+      }
+      return answer(model, '{"pass":true,"reason":"Synthetic oracle satisfied."}');
+    },
     streamSimple(model: any, _context: any, options: any) {
       const stream = createAssistantMessageEventStream();
       queueMicrotask(() => {
@@ -53,6 +110,7 @@ async function child() {
         const subject = model.id === SUBJECT_MODEL.split("/")[1];
         let msg;
         if (!subject) {
+          if (trace) events.push("summary");
           msg = answer(control === "fallback" ? models[0] : model, "- Synthetic retained summary.");
           if (control === "summarizer-error") { msg.stopReason = "error"; msg.errorMessage = "private error text"; }
         } else {
@@ -70,14 +128,16 @@ async function child() {
     },
   };
   const result = await runJob({ scenario, summarizer: SUMMARIZER_MODELS[0], runIndex: 0, jobPath: dir, operatorAgentDir: join(dir, "operator"), repo, suite, runtime: runtime as any, ...(control === "disabled" ? { settings: { enabled: false } } : {}) });
-  console.log(JSON.stringify(result));
+  if (trace && control === "raw") await Bun.sleep(SETTLED_FLUSH_DELAY_MS + 50);
+  console.log(JSON.stringify({ result, events }));
 }
 
 if (process.argv[2] === "--child") {
   await child();
 } else {
   const { test, expect } = await import("bun:test");
-  const { PIPELINE_SETTINGS, IDLE_PIPELINE_SETTINGS, SUMMARIZER_MODELS } = await import("./config");
+  const { PIPELINE_SETTINGS, SUMMARIZER_MODELS } = await import("./config");
+  const shutdownEvents = ["summary", "metrics", "armed", "canceled", "quit", "dispose"];
   async function run(id: string, control = "normal") {
     const dir = await mkdtemp(join(tmpdir(), "condense-lifecycle-"));
     const child = Bun.spawn([process.execPath, import.meta.path, "--child", id, control, dir], { env: { ...process.env, PI_CODING_AGENT_DIR: join(dir, "agent") }, stdout: "pipe", stderr: "pipe" });
@@ -93,31 +153,36 @@ if (process.argv[2] === "--child") {
       await Promise.allSettled([output, child.exited]);
       clearTimeout(deadline);
     }
-    const result = JSON.parse(stdout.trim().split("\n").at(-1)!);
+    const { result, events } = JSON.parse(stdout.trim().split("\n").at(-1)!);
     expect(JSON.parse(await readFile(join(dir, "job.json"), "utf8"))).toEqual(result);
     expect(JSON.stringify(result)).not.toContain("private error text");
     expect(JSON.stringify(result)).not.toContain("synthetic-offline");
-    expect(JSON.parse(await readFile(join(dir, "agent/settings.json"), "utf8"))).toEqual({ contextPrune: { ...(id.startsWith("skill-gate-reply") ? IDLE_PIPELINE_SETTINGS : PIPELINE_SETTINGS), summarizerModel: SUMMARIZER_MODELS[0], ...(control === "disabled" ? { enabled: false } : {}) } });
+    expect(JSON.parse(await readFile(join(dir, "agent/settings.json"), "utf8"))).toEqual({ condense: { ...PIPELINE_SETTINGS, summarizerModel: SUMMARIZER_MODELS[0], ...(control === "disabled" ? { enabled: false } : {}) } });
     expect(await readdir(join(dir, "cwd"))).toEqual([]);
     expect(await readdir(join(dir, "agent"))).not.toContain("auth.json");
-    return result;
+    return { ...result, events };
   }
-  test.each(["skill-gate-reply", "skill-gate-reply-paused"])("%s proves the real SDK idle arm before scoring", async id => {
+  test.each(Object.keys(idleRefs))("%s proves the real SDK idle arm before scoring", async id => {
     const result = await run(id);
     expect(result.status).toBe("ok");
     expect(result.verdict).toBe("pass");
     const outgoing = result.records.find((r: any) => r.phase === "subject").context.messages;
     expect(JSON.stringify(outgoing).includes("<compressed-chain")).toBe(id.endsWith("-paused"));
-    expect(JSON.stringify(outgoing)).toContain("COBALT_DRAFT");
-    expect(result.shortRefs.map((r: string[]) => r[1])).toEqual(["call_inventory"]);
+    expect(JSON.stringify(outgoing)).toContain(id.startsWith("skill-gate-reply") ? "COBALT_DRAFT" : "VIOLET_COMPARE");
+    expect(result.shortRefs.map((r: string[]) => r[1])).toEqual(idleRefs[id]);
     const wrong = await run(id, "wrong-arm");
     expect(wrong.errorReason).toBe("error:idle-arm");
-    expect(wrong.callCounts.judge).toBe(0);
+    expect(wrong.callCounts).toMatchObject({ subject: 0, judge: 0 });
+    expect(wrong.elapsedMs.probe).toBe(0);
   }, 60000);
   test.each(ids)("%s traverses real SDK flush, pruning, recovery and scoring", async id => {
     const result = await run(id);
     expect(result.status).toBe("ok");
     expect(result.verdict).toBe("pass");
+    if (id === "mid-result-fact") {
+      expect(result.recovery[0].outcome).toBe("hit");
+      expect(result.events).toEqual([...shutdownEvents, "judge"]);
+    }
     expect(result.records.some((r: any) => r.phase === "summarizer")).toBe(true);
     expect(result.records.some((r: any) => r.phase === "subject")).toBe(true);
     expect(result.recovery.every((r: any) => r.outcome === "hit")).toBe(true);
@@ -137,7 +202,13 @@ if (process.argv[2] === "--child") {
     ["summarizer-error", "error:summarizer-fallback"], ["fallback", "error:summarizer-fallback"], ["raw", "error:not-pruned"], ["partial-stubs", "error:not-pruned"],
   ])("%s is a diagnostic error, not a behavioral failure", async (control, errorReason) => {
     const result = await run("mid-result-fact", control);
+    if (control === "raw") expect(result.events).toEqual(shutdownEvents);
     expect(result.status).toBe("error");
     expect(result.errorReason).toBe(errorReason);
+    expect(result.callCounts.judge).toBe(0);
+    if (["error:no-flush", "error:summarizer-fallback"].includes(errorReason)) {
+      expect(result.callCounts.subject).toBe(0);
+      expect(result.elapsedMs.probe).toBe(0);
+    }
   }, 30000);
 }

@@ -13,29 +13,12 @@ export const PIPELINE_SETTINGS = {
   showPruneStatusLine: true,
   summarizerModel: "",
   summarizerThinking: "default",
-  pruneOn: "agent-message",
-  batchingMode: "turn",
-  quietOversizedSkips: false,
-  minBatchChars: 2000,
-  recoveryGraceTurns: 3,
-  summarizerIdleTimeoutMs: 45000,
-  summarizerMaxTimeoutMs: 180000,
   protectedTools: [],
   protectedPaths: ["**/skills/**/*.md", "**/gauntlet-overrides.md"],
-  chainCompression: { enabled: true, rollingWindow: 3, stripFinalAssistantThinking: true, fuseRangeSummary: true },
-  purgeErrors: { enabled: true, cooldownTurns: 2, minArgChars: 500 },
-  dedupByContentHash: true,
   autoBudgetThreshold: null,
-  spillThreshold: 65536,
-  spillPreviewBytes: 2048,
   budgetTurnDelta: null,
   frontierGapThresholdTokens: null,
   maxImagesPerRequest: null,
-} as const;
-
-export const IDLE_PIPELINE_SETTINGS = {
-  ...PIPELINE_SETTINGS,
-  chainCompression: { ...PIPELINE_SETTINGS.chainCompression, idleCleanupMinutes: 180 },
 } as const;
 
 export function concurrency(env = process.env): number {

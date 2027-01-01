@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { NestedToolCalls } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import type { CapturedBatch, CapturedToolCall, BatchingMode } from "./types.js";
+import type { CapturedBatch, CapturedToolCall } from "./types.js";
 import { occKey, resultTimestampOf } from "./occurrence-key.js";
 import { isChainAnchorCustom } from "./chain-detector.js";
 
@@ -153,8 +153,8 @@ export function captureUnindexedBatchesFromSession(
   // userTurnGroup increments on every user message or eligible custom anchor seen
   // while walking the branch. All assistant tool-call batches between two
   // consecutive boundaries share the same userTurnGroup. This is used by
-  // groupBatchesByMode to merge turns within a single user → final-agent-message
-  // span when batchingMode === "agent-message".
+  // groupBatchesByAgentMessage to merge turns within a single user →
+  // final-agent-message span.
   let userTurnGroup = 0;
 
   for (let i = 0; i < msgs.length; i++) {
@@ -251,16 +251,9 @@ export function serializeBatchForSummarizer(batch: CapturedBatch): string {
 }
 
 /**
- * Groups CapturedBatches according to the chosen batching mode.
- *
- * - "turn"          : returns the input array unchanged (one summary per assistant turn).
- * - "agent-message" : merges all consecutive batches that share the same `userTurnGroup`
- *                     into a single CapturedBatch, producing one summary per
- *                     user → final-agent-message span.
- *
- * Batches without a `userTurnGroup` (e.g. from the live `turn_end` capture path) are
- * always passed through one-per-batch regardless of mode — grouping only applies to
- * batches captured from the session branch scan.
+ * Merges consecutive batches that share a `userTurnGroup`, so a user →
+ * final-agent-message span produces one summary. Batches without a
+ * `userTurnGroup` (the live `turn_end` capture path) pass through unmerged.
  *
  * Merge rules:
  *   - `assistantText` = non-empty values joined with "\n\n"
@@ -269,9 +262,7 @@ export function serializeBatchForSummarizer(batch: CapturedBatch): string {
  *   - `timestamp`     = last batch's timestamp
  *   - `userTurnGroup` = shared group value of the merged batches
  */
-export function groupBatchesByMode(batches: CapturedBatch[], mode: BatchingMode): CapturedBatch[] {
-  if (mode !== "agent-message") return batches;
-
+export function groupBatchesByAgentMessage(batches: CapturedBatch[]): CapturedBatch[] {
   const out: CapturedBatch[] = [];
   // current tracks the mutable merged batch being built for the current group.
   // We spread into a plain object so we can mutate it without affecting the source.

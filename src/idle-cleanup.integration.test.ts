@@ -6,10 +6,10 @@ import { join } from "node:path";
 import { captureBatch, extractToolResultText, projectBranchMessages } from "./batch-capture.js";
 import { ToolCallIndexer } from "./indexer.js";
 import { detectChains } from "./chain-detector.js";
-import { expectNoOrphanToolResults } from "./test-support.js";
+import { expectNoOrphanToolResults, overrideInternalDefaults } from "./test-support.js";
 import { supersededStub } from "./supersede.js";
 import { DiagnosticSink } from "./diagnostics.js";
-import { CUSTOM_TYPE_CHAIN, CUSTOM_TYPE_DIAGNOSTIC, CUSTOM_TYPE_FLUSH_METRICS, CUSTOM_TYPE_SUMMARY, DEFAULT_CONFIG, QUERY_TOOL_NAME, SETTLED_FLUSH_DELAY_MS } from "./types.js";
+import { CUSTOM_TYPE_CHAIN, CUSTOM_TYPE_DIAGNOSTIC, CUSTOM_TYPE_FLUSH_METRICS, CUSTOM_TYPE_SUMMARY, QUERY_TOOL_NAME, SETTLED_FLUSH_DELAY_MS } from "./types.js";
 
 function closedChainBranch(endMs: number, count: number): any[] {
   const branch: any[] = [];
@@ -44,25 +44,15 @@ async function boot(
   branch: any[],
   hasUI: boolean,
   config: Record<string, unknown> = {},
-  options: { minBatchChains?: number | null } = {},
+  overrides: Parameters<typeof overrideInternalDefaults>[0] = {},
 ) {
+  const restoreDefaults = overrideInternalDefaults(overrides);
   const agentDir = mkdtempSync(join(tmpdir(), "pi-condense-idle-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
-  const configChain = config.chainCompression as Record<string, unknown> | undefined;
-  const chainCompression = options.minBatchChains === null
-    ? configChain
-    : { minBatchChains: options.minBatchChains ?? 1, ...configChain };
-  const contextPrune: Record<string, unknown> = {
-    enabled: true,
-    showPruneStatusLine: false,
-    ...config,
-    ...(chainCompression ? { chainCompression } : {}),
-  };
-  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ contextPrune }));
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ condense: { enabled: true, showPruneStatusLine: false, ...config } }));
 
   const handlers = new Map<string, (event: any, ctx: any) => any>();
-  const commands = new Map<string, any>();
   const appended: Array<{ type: string; data: any }> = [];
   const appendEntry = (type: string, data: any) => {
     const id = `entry-${branch.length}`;
@@ -73,7 +63,7 @@ async function boot(
   const pi: any = {
     on: (name: string, fn: (event: any, ctx: any) => any) => handlers.set(name, fn),
     appendEntry,
-    registerCommand: (name: string, command: any) => commands.set(name, command),
+    registerCommand() {},
     registerTool() {},
     registerMessageRenderer() {},
     sendMessage() { throw new Error("The idle fixture must not send a summary message."); },
@@ -100,6 +90,7 @@ async function boot(
   };
   const fire = (name: string, event: any = {}) => handlers.get(name)?.({ type: name, ...event }, ctx);
   const restore = () => {
+    restoreDefaults();
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
   };
@@ -122,8 +113,7 @@ async function boot(
     await fire("input", { text: "Continue.", source });
     await fire("before_agent_start", { messageType, prompt: "Continue.", systemPrompt: "" });
   };
-  const compact = () => commands.get("pruner").handler("compact", ctx);
-  return { fire, appended, restore, request, submit, compact, ctx, pi };
+  return { fire, appended, restore, request, submit, ctx, pi };
 }
 
 function summarizedBranch(endMs: number) {
@@ -172,7 +162,7 @@ describe("idle cleanup", () => {
     for (const entry of branch) {
       if (entry.message.role === "toolResult") entry.message.content[0].text = "raw result ".repeat(20);
     }
-    const harness = await boot(branch, true, { minBatchChars: 0 });
+    const harness = await boot(branch, true, {}, { minBatchChars: 0 });
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
     const summarize = spyOn(summarizer, "summarizeBatches").mockImplementation(async (batches) => {
@@ -221,7 +211,7 @@ describe("idle cleanup", () => {
 
   it("skips idle cleanup for an unawaited budget flush still in flight at submission", async () => {
     const branch = closedChainBranch(Date.now() - 240 * 60_000, 2);
-    const harness = await boot(branch, false, { minBatchChars: 0, autoBudgetThreshold: 0.8 });
+    const harness = await boot(branch, false, { autoBudgetThreshold: 0.8 }, { minBatchChars: 0, chainCompression: { minBatchChains: 1 } });
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
     let entered!: () => void;
@@ -254,7 +244,7 @@ describe("idle cleanup", () => {
 
   it("compresses re-armed no-UI chains without flushing before the first request", async () => {
     const branch = closedChainBranch(Date.now() - 240 * 60_000, 2);
-    const harness = await boot(branch, false, { minBatchChars: 0 });
+    const harness = await boot(branch, false, {}, { minBatchChars: 0 });
     const summarize = spyOn(summarizer, "summarizeBatches");
     try {
       await harness.submit("rpc");
@@ -347,34 +337,6 @@ describe("idle cleanup", () => {
   });
 
   it.each([
-    { minutes: 0.5, age: 0.25, hasUI: false, compressed: 0 },
-    { minutes: 0.5, age: 1, hasUI: false, compressed: 3 },
-    { minutes: 60, age: 59, hasUI: true, compressed: 0 },
-    { minutes: 60, age: 61, hasUI: true, compressed: 3 },
-    { minutes: 480, age: 240, hasUI: false, compressed: 0 },
-    { minutes: 480, age: 481, hasUI: false, compressed: 3 },
-  ])("honors a custom threshold loaded from partial settings (%j)", async ({ minutes, age, hasUI, compressed }) => {
-    const branch = closedChainBranch(Date.now() - age * 60_000, 3);
-    const harness = await boot(branch, hasUI, { chainCompression: { idleCleanupMinutes: minutes } });
-    try {
-      const messages = [
-        ...projectBranchMessages(branch),
-        { role: "user", content: [{ type: "text", text: "Continue." }], timestamp: Date.now() },
-      ];
-      const before = (await harness.fire("context", { messages }))?.messages ?? messages;
-      await harness.submit();
-      const after = (await harness.fire("context", { messages }))?.messages ?? messages;
-      expect(harness.appended.filter((entry) => entry.type === CUSTOM_TYPE_CHAIN)).toHaveLength(compressed);
-      expect(after.filter((message: any) => message.role === "toolResult")).toHaveLength(3 - compressed);
-      if (compressed === 0) expect(after).toEqual(before);
-      expectNoOrphanToolResults(after);
-    } finally {
-      await harness.fire("session_shutdown");
-      harness.restore();
-    }
-  });
-
-  it.each([
     { promptCache: undefined, age: 59, compressed: 0 },
     { promptCache: undefined, age: 61, compressed: 3 },
     { promptCache: { short: 300 }, age: 59, compressed: 0 },
@@ -411,9 +373,7 @@ describe("idle cleanup", () => {
     { retention: undefined, age: 6, compressed: 3 },
   ])("the handler passes the model's declared lifetime (%j)", async ({ retention, age, compressed }) => {
     const branch = closedChainBranch(Date.now() - age * 60_000, 3);
-    const harness = await boot(branch, false, {
-      chainCompression: { ...DEFAULT_CONFIG.chainCompression, idleCleanupMinutes: 1 },
-    });
+    const harness = await boot(branch, false, {}, { chainCompression: { idleCleanupMinutes: 1 } });
     const previousRetention = process.env.PI_CACHE_RETENTION;
     try {
       if (retention === undefined) delete process.env.PI_CACHE_RETENTION;
@@ -471,33 +431,10 @@ describe("idle cleanup", () => {
     }
   });
 
-  it.each([
-    { idle: true, fuse: true },
-    { idle: false, fuse: false },
-    { idle: false, fuse: true },
-  ])("keeps literal idle summaries and protected outputs across reload, while compact keeps its rendering (%j)", async ({ idle, fuse }) => {
+  it("keeps literal idle summaries and protected outputs across reload, without a model call", async () => {
     const fixture = summarizedBranch(Date.now() - 240 * 60_000);
-    const config = {
-      protectedTools: ["plan_tracker", "phase_tracker"], summarizerModel: "default",
-      chainCompression: { ...DEFAULT_CONFIG.chainCompression, fuseRangeSummary: fuse },
-    };
+    const config = { protectedTools: ["plan_tracker", "phase_tracker"], summarizerModel: "default" };
     const harness = await boot(fixture.branch, false, config);
-    const fuseInputs: string[] = [];
-    harness.ctx.model = { id: "fixture", provider: "fixture", api: "fixture" };
-    harness.ctx.modelRegistry.getApiKeyAndHeaders = async () => ({ ok: true, apiKey: "synthetic" });
-    harness.ctx.modelRegistry.streamSimple = (_model: any, input: any) => {
-      fuseInputs.push(input.messages[0].content[0].text);
-      return {
-        async *[Symbol.asyncIterator]() {},
-        async result() {
-          return {
-            stopReason: "stop", content: [{ type: "text", text: "FUSED refers to {b1}." }],
-            usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-          };
-        },
-      };
-    };
     let rendered: any[];
     try {
       await harness.request(); // Consume session_start's cold floor before the covering read exists.
@@ -516,17 +453,13 @@ describe("idle cleanup", () => {
       expect(before.find((m: any) => m.toolCallId === older.toolCallId)).toEqual(older);
       expect(before.find((m: any) => m.toolCallId === newer.toolCallId)).toEqual(newer);
 
-      if (idle) await harness.submit();
-      else await harness.compact();
+      await harness.submit();
       const entries = harness.appended.filter((e) => e.type === CUSTOM_TYPE_CHAIN).map((e) => e.data);
       expect(entries).toHaveLength(3);
-      expect(fuseInputs).toHaveLength(!idle && fuse ? 1 : 0);
-      if (!idle && fuse) expect(fuseInputs[0]).toContain(fixture.summaries.slice(1).join("\n\n"));
       rendered = (await harness.request()).slice(0, -1);
       const bodies = rendered.filter((m: any) => m.role === "user" && m.content[0]?.text?.startsWith("<compressed-chain"));
       expect(bodies).toHaveLength(3);
-      const storedBody = !idle && fuse ? "FUSED refers to {b1}." : fixture.summaries.slice(1).join("\n\n");
-      const expectedBody = idle ? storedBody : storedBody.replace("{b1}", fixture.summaries[0]);
+      const expectedBody = fixture.summaries.slice(1).join("\n\n");
       const protectedBody = fixture.protectedResults.map((m) => {
         const text = m === older ? supersededStub(olderCall.arguments.path) : extractToolResultText(m);
         return `\n\n<protected-output tool="${m.toolName}">\n${text}\n</protected-output>`;
@@ -534,7 +467,7 @@ describe("idle cleanup", () => {
       expect(bodies[1].content[0].text).not.toContain(extractToolResultText(older));
       expect(bodies[1].content[0].text).toBe(`<compressed-chain id="${entries[1].blockId}" tools="${entries[1].toolRefs.join(",")}">\n${expectedBody}${protectedBody}\n</compressed-chain>`);
       expect(bodies[0].content[0].text).toContain(`\n${fixture.summaries[0]}\n</compressed-chain>`);
-      for (const entry of entries) expect(entry.literalSummary).toBe(idle ? true : undefined);
+      for (const entry of entries) expect(entry.literalSummary).toBe(true);
       for (const user of fixture.users) expect(rendered.find((m) => m.timestamp === user.timestamp)).toEqual(user);
       for (const final of fixture.finals) expect(rendered.find((m) => m.timestamp === final.timestamp)).toEqual({
         ...final, content: final.content.filter((b: any) => b.type !== "thinking"),
@@ -555,7 +488,7 @@ describe("idle cleanup", () => {
     }
   });
 
-  it.each([true, false])("retains unsummarized occurrences in idle chains across reload without changing manual compression (idle=%s)", async (idle) => {
+  it("retains unsummarized occurrences in idle chains across reload", async () => {
     const endMs = Date.now() - 240 * 60_000;
     const branch = closedChainBranch(endMs, 2);
     const indexer = new ToolCallIndexer();
@@ -581,12 +514,11 @@ describe("idle cleanup", () => {
     );
     const zeroSummary = branch[8].message;
     zeroSummary.content.push({ type: "image", mimeType: "image/png", data: "c3ludGhldGlj" });
-    const config = { protectedTools: [], chainCompression: { ...DEFAULT_CONFIG.chainCompression, fuseRangeSummary: false } };
+    const config = { protectedTools: [] };
     const harness = await boot(branch, false, config);
     let rendered: any[];
     try {
-      if (idle) await harness.submit();
-      else await harness.compact();
+      await harness.submit();
       const entries = harness.appended.filter((e) => e.type === CUSTOM_TYPE_CHAIN).map((e) => e.data);
       expect(entries).toHaveLength(2);
       expect(entries[0].bodySource).toBeUndefined();
@@ -599,8 +531,8 @@ describe("idle cleanup", () => {
       for (const [i, result] of [latest, zeroSummary].entries()) {
         const text = extractToolResultText(result);
         const block = `\n\n<protected-output tool="${result.toolName}">\n${text}\n</protected-output>`;
-        expect(bodies[i].content[0].text.includes(block)).toBe(idle);
-        expect(entries[i].protectedToolCallIds ?? []).toEqual(idle ? [`${result.toolCallId}@${result.timestamp}`] : []);
+        expect(bodies[i].content[0].text).toContain(block);
+        expect(entries[i].protectedToolCallIds ?? []).toEqual([`${result.toolCallId}@${result.timestamp}`]);
       }
       const restoredIndex = new ToolCallIndexer();
       restoredIndex.reconstructFromSession(harness.ctx);
@@ -772,8 +704,6 @@ describe("idle cleanup", () => {
     { source: "extension", messageType: "user", config: {} },
     { source: "interactive", messageType: "custom", config: {} },
     { source: "interactive", messageType: "user", config: { enabled: false } },
-    { source: "rpc", messageType: "user", config: { pruneOn: "on-demand" } },
-    { source: "interactive", messageType: "user", config: { chainCompression: { ...DEFAULT_CONFIG.chainCompression, enabled: false } } },
     { source: "interactive", messageType: "user", config: {}, shutdown: true },
   ])("gates idle compression by human submission, automatic pruning, and a live session (%j)", async ({ source, messageType, config, shutdown }) => {
     const branch = closedChainBranch(Date.now() - 240 * 60_000, 3);
@@ -833,7 +763,7 @@ describe("idle cleanup 60m default bypasses warm gate", () => {
     const fixedNow = 1_750_000_000_000;
     const nowSpy = spyOn(Date, "now").mockReturnValue(fixedNow);
     const branch = closedChainBranch(fixedNow - elapsedMs, 2);
-    const harness = await boot(branch, true, {}, { minBatchChains: null });
+    const harness = await boot(branch, true);
     try {
       await harness.submit("interactive");
       expect(harness.appended.filter((entry) => entry.type === CUSTOM_TYPE_CHAIN)).toHaveLength(expected);
@@ -845,29 +775,14 @@ describe("idle cleanup 60m default bypasses warm gate", () => {
     }
   });
 
-  it("honors explicit 180m override at 120m and longer declared cache lifetime under unpinned default config", async () => {
+  it("honors a longer declared cache lifetime", async () => {
     const fixedNow = 1_750_000_000_000;
     const nowSpy = spyOn(Date, "now").mockReturnValue(fixedNow);
     const previousRetention = process.env.PI_CACHE_RETENTION;
     try {
-      const overrideBranch = closedChainBranch(fixedNow - 120 * 60_000, 2);
-      const overrideHarness = await boot(
-        overrideBranch,
-        true,
-        { chainCompression: { idleCleanupMinutes: 180 } },
-        { minBatchChains: null },
-      );
-      try {
-        await overrideHarness.submit("interactive");
-        expect(overrideHarness.appended.filter((entry) => entry.type === CUSTOM_TYPE_CHAIN)).toHaveLength(0);
-      } finally {
-        await overrideHarness.fire("session_shutdown");
-        overrideHarness.restore();
-      }
-
       process.env.PI_CACHE_RETENTION = "long";
       const ttlSkipBranch = closedChainBranch(fixedNow - 90 * 60_000, 2);
-      const ttlSkipHarness = await boot(ttlSkipBranch, false, {}, { minBatchChains: null });
+      const ttlSkipHarness = await boot(ttlSkipBranch, false);
       try {
         ttlSkipHarness.ctx.model = { id: "fixture", provider: "fixture", api: "anthropic-messages", promptCache: { long: 7200 } };
         await ttlSkipHarness.submit("interactive");
@@ -878,7 +793,7 @@ describe("idle cleanup 60m default bypasses warm gate", () => {
       }
 
       const ttlFireBranch = closedChainBranch(fixedNow - 121 * 60_000, 2);
-      const ttlFireHarness = await boot(ttlFireBranch, false, {}, { minBatchChains: null });
+      const ttlFireHarness = await boot(ttlFireBranch, false);
       try {
         ttlFireHarness.ctx.model = { id: "fixture", provider: "fixture", api: "anthropic-messages", promptCache: { long: 7200 } };
         await ttlFireHarness.submit("interactive");
@@ -894,39 +809,14 @@ describe("idle cleanup 60m default bypasses warm gate", () => {
     }
   });
 
-  it.each([
-    { label: "enabled: false", config: { enabled: false } },
-    { label: "chainCompression.enabled: false", config: { chainCompression: { enabled: false } } },
-    { label: "pruneOn: on-demand", config: { pruneOn: "on-demand" } },
-  ])("respects disable switch ($label) past 61m under unpinned default config", async ({ config }) => {
+  it("does nothing past 61m while disabled", async () => {
     const fixedNow = 1_750_000_000_000;
     const nowSpy = spyOn(Date, "now").mockReturnValue(fixedNow);
     const branch = closedChainBranch(fixedNow - 61 * 60_000, 2);
-    const harness = await boot(branch, true, config, { minBatchChains: null });
+    const harness = await boot(branch, true, { enabled: false });
     try {
       await harness.submit("interactive");
       expect(harness.appended.filter((entry) => entry.type === CUSTOM_TYPE_CHAIN)).toHaveLength(0);
-    } finally {
-      await harness.fire("session_shutdown");
-      nowSpy.mockRestore();
-      harness.restore();
-    }
-  });
-
-  it("manual /pruner compact bypasses default minBatchChains immediately without an idle pause", async () => {
-    const fixedNow = 1_750_000_000_000;
-    const nowSpy = spyOn(Date, "now").mockReturnValue(fixedNow);
-    const branch = closedChainBranch(fixedNow - 10_000, 2);
-    const harness = await boot(branch, true, {}, { minBatchChains: null });
-    try {
-      await harness.compact();
-      const compressed = harness.appended.filter((entry) => entry.type === CUSTOM_TYPE_CHAIN);
-      expect(compressed).toHaveLength(2);
-      expect(compressed.map((entry) => entry.data.startUserTimestamp)).toEqual([
-        branch[0].message.timestamp,
-        branch[4].message.timestamp,
-      ]);
-      expectNoOrphanToolResults(await harness.request());
     } finally {
       await harness.fire("session_shutdown");
       nowSpy.mockRestore();

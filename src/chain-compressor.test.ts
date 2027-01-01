@@ -11,7 +11,7 @@ import {
 } from "./chain-compressor.js";
 import type { ChainCompressorIndexerDeps } from "./chain-compressor.js";
 import type { ChainRange, ChainCompressionEntry, ToolCallRecord } from "./types.js";
-import { CUSTOM_TYPE_CHAIN, CUSTOM_TYPE_INDEX, CUSTOM_TYPE_SUMMARY, DEFAULT_CONFIG, QUERY_TOOL_NAME } from "./types.js";
+import { CUSTOM_TYPE_CHAIN, CUSTOM_TYPE_INDEX, CUSTOM_TYPE_SUMMARY, INTERNAL_DEFAULTS, QUERY_TOOL_NAME } from "./types.js";
 import { detectChains } from "./chain-detector.js";
 import { inGraceRecoveryToolCallIds } from "./recovery-grace.js";
 import { occKey } from "./occurrence-key.js";
@@ -1014,7 +1014,7 @@ describe("compressEligible - idle retention through the real indexer, spill, and
       turns[2], ...unsummarized,
       { role: "assistant", timestamp: 2100, content: [{ type: "text", text: "Done again." }] },
     ];
-    const render = (from: ToolCallIndexer) => pruneMessages(messages, from, DEFAULT_CONFIG.chainCompression).messages;
+    const render = (from: ToolCallIndexer) => pruneMessages(messages, from, INTERNAL_DEFAULTS.chainCompression).messages;
     const stubs = new Map<string, string>(
       render(indexer).filter((m: any) => m.role === "toolResult").map((m: any) => [m.toolCallId, m.content[0].text]),
     );

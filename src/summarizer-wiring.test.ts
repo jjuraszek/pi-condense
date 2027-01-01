@@ -4,7 +4,7 @@ let streamImpl: (model: any, input?: any, opts?: any) => any = () => {
 };
 const { summarizeBatch, summarizeRange } = await import("./summarizer.js");
 const { FallbackController } = await import("./summarizer-fallback.js");
-const { DEFAULT_CONFIG, SUMMARIZER_IDLE_TIMEOUT_PRESETS } = await import("./types.js");
+const { DEFAULT_CONFIG } = await import("./types.js");
 
 const PRIMARY = { id: "primary-model", provider: "provider-a", name: "Primary", api: "openai-responses" };
 const SESSION = { id: "session-model", provider: "provider-b", name: "Session", api: "openai-responses" };
@@ -332,8 +332,8 @@ describe("runSummarization wiring — timeouts", () => {
       streamImpl = () => deafStream();
       const notes: Note[] = [];
       const ctx = makeCtx(notes, VIRTUAL);
-      const cfg = { ...DEFAULT_CONFIG, summarizerModel: "default", summarizerIdleTimeoutMs: idleMs, summarizerMaxTimeoutMs: maxMs };
-      expect(await summarizeBatch(makeBatch(), cfg, ctx, {})).toBeNull();
+      const timeouts = { idleTimeoutMs: idleMs, maxTimeoutMs: maxMs };
+      expect(await summarizeBatch(makeBatch(), DEFAULT_CONFIG, ctx, { timeouts })).toBeNull();
       expect(notes).toHaveLength(1);
       expect(notes[0].level).toBe("warning");
       expect(notes[0].msg).toMatch(message);
@@ -346,8 +346,8 @@ describe("runSummarization wiring — timeouts", () => {
     const ctx = makeCtx(notes, VIRTUAL);
     const ac = new AbortController();
     setTimeout(() => ac.abort(), 20);
-    const cfg = { ...DEFAULT_CONFIG, summarizerModel: "default", summarizerIdleTimeoutMs: 0, summarizerMaxTimeoutMs: 0 };
-    await expect(summarizeBatch(makeBatch(), cfg, ctx, { signal: ac.signal })).rejects.toThrow();
+    const timeouts = { idleTimeoutMs: 0, maxTimeoutMs: 0 };
+    await expect(summarizeBatch(makeBatch(), DEFAULT_CONFIG, ctx, { signal: ac.signal, timeouts })).rejects.toThrow();
     expect(notes).toHaveLength(0);
   });
 
@@ -355,8 +355,8 @@ describe("runSummarization wiring — timeouts", () => {
     streamImpl = (_m, _i, opts) => hangingStream(opts);
     const notes: Note[] = [];
     const ctx = makeCtx(notes);
-    const cfg = { ...DEFAULT_CONFIG, summarizerModel: "default", summarizerIdleTimeoutMs: 20, summarizerMaxTimeoutMs: 0 };
-    const r = await summarizeBatch(makeBatch(), cfg, ctx, {});
+    const timeouts = { idleTimeoutMs: 20, maxTimeoutMs: 0 };
+    const r = await summarizeBatch(makeBatch(), DEFAULT_CONFIG, ctx, { timeouts });
     expect(r).toBeNull();
     const warnings = notes.filter((n) => n.level === "warning");
     expect(warnings).toHaveLength(1);
@@ -368,8 +368,8 @@ describe("runSummarization wiring — timeouts", () => {
     streamImpl = (_m, _i, opts) => hangingStream(opts);
     const notes: Note[] = [];
     const ctx = makeCtx(notes);
-    const cfg = { ...DEFAULT_CONFIG, summarizerModel: "default", summarizerIdleTimeoutMs: 0, summarizerMaxTimeoutMs: 20 };
-    const r = await summarizeBatch(makeBatch(), cfg, ctx, {});
+    const timeouts = { idleTimeoutMs: 0, maxTimeoutMs: 20 };
+    const r = await summarizeBatch(makeBatch(), DEFAULT_CONFIG, ctx, { timeouts });
     expect(r).toBeNull();
     const warnings = notes.filter((n) => n.level === "warning");
     expect(warnings).toHaveLength(1);
@@ -381,8 +381,8 @@ describe("runSummarization wiring — timeouts", () => {
     const notes: Note[] = [];
     const ctx = makeCtx(notes);
     const controller = new FallbackController();
-    const cfg = { ...distinctConfig, summarizerIdleTimeoutMs: 20 };
-    const r = await summarizeBatch(makeBatch(), cfg, ctx, { controller });
+    const timeouts = { idleTimeoutMs: 20 };
+    const r = await summarizeBatch(makeBatch(), distinctConfig, ctx, { controller, timeouts });
     expect(r?.summaryText).toBe("- rescued");
     expect(controller.inFallback).toBe(true);
     expect(notes.filter((n) => n.level === "warning")).toHaveLength(1);
@@ -394,8 +394,8 @@ describe("runSummarization wiring — timeouts", () => {
     const notes: Note[] = [];
     const ctx = makeCtx(notes);
     const controller = new FallbackController();
-    const cfg = { ...distinctConfig, summarizerIdleTimeoutMs: 20 };
-    const r = await summarizeBatch(makeBatch(), cfg, ctx, { controller });
+    const timeouts = { idleTimeoutMs: 20 };
+    const r = await summarizeBatch(makeBatch(), distinctConfig, ctx, { controller, timeouts });
     expect(r).toBeNull();
     expect(notes.filter((n) => n.level === "warning")).toHaveLength(1);
     expect(notes.filter((n) => n.level === "error")).toHaveLength(0);
@@ -407,8 +407,8 @@ describe("runSummarization wiring — timeouts", () => {
     const ctx = makeCtx(notes);
     const ac = new AbortController();
     ac.abort();
-    const cfg = { ...distinctConfig, summarizerIdleTimeoutMs: 20 };
-    await expect(summarizeBatch(makeBatch(), cfg, ctx, { signal: ac.signal })).rejects.toThrow();
+    const timeouts = { idleTimeoutMs: 20 };
+    await expect(summarizeBatch(makeBatch(), distinctConfig, ctx, { signal: ac.signal, timeouts })).rejects.toThrow();
     expect(notes.filter((n) => n.level === "warning")).toHaveLength(0);
   });
 
@@ -416,8 +416,8 @@ describe("runSummarization wiring — timeouts", () => {
     streamImpl = () => okStream("- ok");
     const notes: Note[] = [];
     const ctx = makeCtx(notes);
-    const cfg = { ...DEFAULT_CONFIG, summarizerModel: "default", summarizerIdleTimeoutMs: 0, summarizerMaxTimeoutMs: 0 };
-    const r = await summarizeBatch(makeBatch(), cfg, ctx, {});
+    const timeouts = { idleTimeoutMs: 0, maxTimeoutMs: 0 };
+    const r = await summarizeBatch(makeBatch(), DEFAULT_CONFIG, ctx, { timeouts });
     expect(r?.summaryText).toBe("- ok");
     expect(notes).toHaveLength(0);
   });
@@ -430,8 +430,8 @@ describe("runSummarization wiring — idle reset keeps a flowing stream alive", 
     streamImpl = (_m, _i, opts) => drippingStream(opts, "- flowing summary", 6, 10);
     const notes: Note[] = [];
     const ctx = makeCtx(notes);
-    const cfg = { ...DEFAULT_CONFIG, summarizerModel: "default", summarizerIdleTimeoutMs: 25, summarizerMaxTimeoutMs: 0 };
-    const r = await summarizeBatch(makeBatch(), cfg, ctx, {});
+    const timeouts = { idleTimeoutMs: 25, maxTimeoutMs: 0 };
+    const r = await summarizeBatch(makeBatch(), DEFAULT_CONFIG, ctx, { timeouts });
     expect(r?.summaryText).toBe("- flowing summary");
     expect(notes.filter((n) => n.level === "warning")).toHaveLength(0);
   });
@@ -482,19 +482,9 @@ async function withTimerClock(
 const genericEnter = "pi-condense: summarizer model Primary failing, using session model Session until it recovers";
 
 describe("immediate fallback reasons", () => {
-  it("marks only the 45s preset as default", () => {
-    expect(DEFAULT_CONFIG.summarizerIdleTimeoutMs).toBe(45000);
-    expect(SUMMARIZER_IDLE_TIMEOUT_PRESETS.filter(p => p.label.includes("(default)")))
-      .toEqual([{ value: "45000", label: "45s (default)" }]);
-  });
-
-  for (const raw of [
-    { summarizerModel: "provider-a/primary-model" },
-    { summarizerModel: "provider-a/primary-model", summarizerIdleTimeoutMs: 20000 },
-  ]) {
-    it(`delayed first event with ${raw.summarizerIdleTimeoutMs ?? "resolved default"}`, async () => {
+  for (const timeouts of [undefined, { idleTimeoutMs: 20000 }]) {
+    it(`delayed first event with ${timeouts?.idleTimeoutMs ?? "internal default"}`, async () => {
       await withTimerClock(async clock => {
-        const config = { ...DEFAULT_CONFIG, ...raw };
         const notes: Note[] = [];
         const attempts: any[] = [];
         let primarySignal: AbortSignal;
@@ -508,18 +498,17 @@ describe("immediate fallback reasons", () => {
         };
         const controller = new FallbackController(clock.now);
         let settled = false;
-        const pending = summarizeBatch(makeBatch(), config, makeCtx(notes), { controller });
+        const pending = summarizeBatch(makeBatch(), distinctConfig, makeCtx(notes), { controller, timeouts });
         void pending.then(() => { settled = true; });
         await clock.advance(19999);
         expect(settled).toBe(false);
         await clock.advance(1);
-        if (raw.summarizerIdleTimeoutMs === 20000) {
+        if (timeouts) {
           expect(primarySignal!.aborted).toBe(true);
           expect((await pending)?.summaryText).toBe("- rescued");
           expect(attempts).toEqual([PRIMARY, SESSION]);
           expect(notes).toEqual([{ msg: genericEnter.replace("failing,", "failing (stalled (no output for 20s)),"), level: "warning" }]);
         } else {
-          expect(config.summarizerIdleTimeoutMs).toBe(45000);
           expect(settled).toBe(false);
           expect(primarySignal!.aborted).toBe(false);
           await clock.advance(5000);
@@ -547,10 +536,10 @@ describe("immediate fallback reasons", () => {
           };
         };
         let settled = false;
-        const pending = summarizeBatch(makeBatch(), {
-          ...distinctConfig, summarizerIdleTimeoutMs: kind === "idle" ? 45000 : 0,
-          summarizerMaxTimeoutMs: 180000,
-        }, makeCtx(notes), { controller: new FallbackController(clock.now) });
+        const pending = summarizeBatch(makeBatch(), distinctConfig, makeCtx(notes), {
+          controller: new FallbackController(clock.now),
+          timeouts: { idleTimeoutMs: kind === "idle" ? 45000 : 0, maxTimeoutMs: 180000 },
+        });
         void pending.then(() => { settled = true; });
         await clock.advance(kind === "idle" ? 45000 : 179999);
         expect(settled).toBe(false);
@@ -597,9 +586,10 @@ describe("terminal timeout labels", () => {
           const pending = summarizeBatch(makeBatch(), {
             ...distinctConfig,
             summarizerModel: mode === "legacy" ? "default" : distinctConfig.summarizerModel,
-            summarizerIdleTimeoutMs: kind === "idle" ? 20 : 0,
-            summarizerMaxTimeoutMs: kind === "ceiling" ? 20 : 0,
-          }, makeCtx(notes), mode === "legacy" ? {} : { controller });
+          }, makeCtx(notes), {
+            ...(mode === "legacy" ? {} : { controller }),
+            timeouts: { idleTimeoutMs: kind === "idle" ? 20 : 0, maxTimeoutMs: kind === "ceiling" ? 20 : 0 },
+          });
           await clock.advance(40);
           expect(await pending).toBeNull();
           const label = mode === "unusable-retry" ? "Primary" : "Session";

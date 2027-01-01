@@ -15,7 +15,7 @@ import { isProtected } from "../../src/protected.js";
 import { pruneMessages, sizeMessages } from "../../src/pruner.js";
 import { inGraceRecoveryToolCallIds } from "../../src/recovery-grace.js";
 import { activateClosedChainSuperseded, createSupersedeState, findSuperseded, supersededStub } from "../../src/supersede.js";
-import type { ChainCompressionEntry, ContextPruneConfig } from "../../src/types.js";
+import { INTERNAL_DEFAULTS, type ChainCompressionEntry, type ContextPruneConfig } from "../../src/types.js";
 import { assertOutsideRepo } from "./paths.js";
 
 export interface IdleOptions { inputs: string[]; out?: string; minutes?: number }
@@ -137,16 +137,16 @@ export async function replayIdleSessions(options: IdleOptions, config: ContextPr
         const entry = branch[entryIndex];
         if (entry.type !== "message" || entry.message.role !== "user") continue;
         const prefix = branch.slice(0, entryIndex), now = Date.parse(entry.timestamp);
-        if (!idleCleanupDue({ branch: prefix, now, thresholdMinutes: options.minutes ?? config.chainCompression.idleCleanupMinutes })) continue;
+        if (!idleCleanupDue({ branch: prefix, now, thresholdMinutes: options.minutes ?? INTERNAL_DEFAULTS.chainCompression.idleCleanupMinutes })) continue;
         report.returnsFound++;
-        if (!config.enabled || !config.chainCompression.enabled || config.pruneOn === "on-demand") continue;
+        if (!config.enabled) continue;
         const indexer = new ToolCallIndexer();
         indexer.reconstructFromSession({ sessionManager: { getBranch: () => prefix } } as any);
         const messages = projectBranchMessages(prefix);
         const request = [...messages, entry.message];
         const predicate = (name: string, args: unknown, nested?: any) => isProtected(name, args, config, nested);
         const state = createSupersedeState(), registered = indexer.getChainEntries();
-        const before = render(request, indexer, config.chainCompression, config.purgeErrors, config, config.recoveryGraceTurns, undefined, { state, isProtected: predicate }).messages;
+        const before = render(request, indexer, INTERNAL_DEFAULTS.chainCompression, INTERNAL_DEFAULTS.purgeErrors, config, INTERNAL_DEFAULTS.recoveryGraceTurns, undefined, { state, isProtected: predicate }).messages;
         const neverSummarized = new Set(before.filter(message => message.role === "toolResult" &&
           !indexer.hasPerBatchSummaryCoveringAny([occurrence(message)])).map(occurrence));
         // Compare pointer stubs to the unchanged render, not the original result text.
@@ -161,9 +161,9 @@ export async function replayIdleSessions(options: IdleOptions, config: ContextPr
           diagnostics: { report: () => {} },
           // Replay is read-only. Keep recovery records inline instead of spilling
           // private result bodies to a sidecar or the source session directory.
-          backfill: { spillThreshold: Infinity, spillPreviewBytes: config.spillPreviewBytes, sessionDir: out, sessionId: "idle" },
-        }, inGraceRecoveryToolCallIds(messages, config.recoveryGraceTurns));
-        const after = render(request, indexer, config.chainCompression, config.purgeErrors, config, config.recoveryGraceTurns, undefined, { state, isProtected: predicate }).messages;
+          backfill: { spillThreshold: Infinity, spillPreviewBytes: INTERNAL_DEFAULTS.spillPreviewBytes, sessionDir: out, sessionId: "idle" },
+        }, inGraceRecoveryToolCallIds(messages, INTERNAL_DEFAULTS.recoveryGraceTurns));
+        const after = render(request, indexer, INTERNAL_DEFAULTS.chainCompression, INTERNAL_DEFAULTS.purgeErrors, config, INTERNAL_DEFAULTS.recoveryGraceTurns, undefined, { state, isProtected: predicate }).messages;
         const { violations, pointerResultsChecked } = preservationViolations(before, after, result.compressedEntries, config, neverSummarized, request, registered, pointerResults);
         report.pointerResultsChecked += pointerResultsChecked;
         report.returnsChecked++;

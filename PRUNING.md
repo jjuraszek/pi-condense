@@ -20,7 +20,7 @@
    - [Protected tools](#protected-tools)
    - [Eager single-result spill](#eager-single-result-spill)
    - [Summarizer input window](#summarizer-input-window)
-   - [Trivial-batch skip (minBatchChars)](#trivial-batch-skip-minbatchchars)
+   - [Trivial-batch skip](#trivial-batch-skip)
    - [Content-hash dedup](#content-hash-dedup)
    - [Oversized summary skip](#oversized-summary-skip)
    - [Frontier persistence](#frontier-persistence)
@@ -189,7 +189,7 @@ graph TB
 - Every pruned tool call is also copied into the pruner's runtime/session index with its `toolCallId`, tool name, args, status, turn index, timestamp, and full `resultText`.
 - A summary message is injected as a `"steer"` (`pi.sendMessage` runtime path) or appended directly via `sessionManager.appendCustomMessageEntry` (session path, used when Pi may already be shutting down). Both deliver before the next LLM call.
 - The session JSONL file retains the original tool-result entries unchanged — pruning only affects what the *next* request sees in active context.
-- **Recovery grace window (`recoveryGraceTurns`, default 3):** direct `context_tree_query` output and any tool result whose recorded nested calls name `context_tree_query` (such as a codemode script that made the lookup) render **verbatim** through the next N user-turn-groups. Grace covers the whole outer result, including output from its other nested calls, and keeps the outer script call's arguments unshrunk until its result is stubbed, unless that result is an error: an errored call's arguments still follow the errored-source cooldown under [Argument Purge](#argument-purge). A nested-call record that does not name the lookup earns no grace. When grace expires or is disabled, normal pruning rules apply. For example, a script that also reads a protected path can still render verbatim.
+- **Recovery grace window:** direct `context_tree_query` output and any tool result whose recorded nested calls name `context_tree_query` (such as a codemode script that made the lookup) render **verbatim** through the next three user-turn groups. Grace covers the whole outer result, including output from its other nested calls, and keeps the outer script call's arguments unshrunk until its result is stubbed, unless that result is an error: an errored call's arguments still follow the errored-source cooldown under [Argument Purge](#argument-purge). A nested-call record that does not name the lookup earns no grace. When grace expires, normal pruning rules apply. For example, a script that also reads a protected path can still render verbatim.
   - Enforced at **render time**, in Phase 1 stub-replace and in chain-compression eligibility — NOT at capture time. Capture-time exclusion would collide with frontier trim: a tool call already past the frontier is dropped forever, so excluding a recovered call from capture would either need to resurrect frontier state or degrade the lifetime bound into permanent verbatim retention for anything ever recovered.
   - Trade-off: this bounds but does not eliminate regrowth. After grace expires, the pruner can stub an eligible result, so the model may need to look it up again.
 
@@ -300,7 +300,7 @@ Custom session entry types written by the extension (NOT in LLM context unless n
 | `context-prune-stats` | `statsAccum.persist` | Cumulative summarizer token/cost snapshot |
 | `context-prune-frontier` | `flushPending` | Last attempted prune boundary (advances even on `skipped-oversized` / `skipped-trivial` / `skipped-deduped`) |
 | `context-prune-dedup-alias` | `indexer.registerDuplicate` | One entry per content-hash dedup hit; rebuilt on `session_start` to repopulate `dedupAliasToOriginal` |
-| `context-prune-chain` | `chain-compressor.compressEligible` (called from `flushPending`, idle cleanup, and `/pruner compact` in `index.ts`) | One entry per compressed chain; `resolveRange` (`src/chain-range-prune.ts`) decides drops **positionally**, not by id. `droppedToolCallIds` is a diagnostic cross-check; optional `droppedOccurrenceKeys` keys the per-batch summary lookup. Optional `protectedToolCallIds` identifies outputs relocated from the resolved range into `<protected-output>` blocks: bare ids for user-protected calls, plus exact occurrence keys for never-summarized results retained by idle cleanup. Optional `stubbedToolCallIds` holds the occurrence keys of never-summarized results that were already a recovery stub at an idle cleanup (capture spill, dedup alias); the same blocks carry their stub, not their raw text. Optional `rangeSummaryText` holds the fused range summary; with `bodySource: "deterministic"` it instead holds the zero-LLM body (call count, tool histogram, span duration, `t<N>` refs) for a zero-summary chain. Idle entries set optional `literalSummary: true`, preserving stored summary text including `{bN}` references without substitution. Entries without it retain block-reference substitution. Rebuilt on `session_start`, including both relocation sets and the literal flag. |
+| `context-prune-chain` | `chain-compressor.compressEligible` (called from `flushPending` and idle cleanup in `index.ts`) | One entry per compressed chain; `resolveRange` (`src/chain-range-prune.ts`) decides drops **positionally**, not by id. `droppedToolCallIds` is a diagnostic cross-check; optional `droppedOccurrenceKeys` keys the per-batch summary lookup. Optional `protectedToolCallIds` identifies outputs relocated from the resolved range into `<protected-output>` blocks: bare ids for user-protected calls, plus exact occurrence keys for never-summarized results retained by idle cleanup. Optional `stubbedToolCallIds` holds the occurrence keys of never-summarized results that were already a recovery stub at an idle cleanup (capture spill, dedup alias); the same blocks carry their stub, not their raw text. Optional `rangeSummaryText` holds the fused range summary; with `bodySource: "deterministic"` it instead holds the zero-LLM body (call count, tool histogram, span duration, `t<N>` refs) for a zero-summary chain. Idle entries set optional `literalSummary: true`, preserving stored summary text including `{bN}` references without substitution. Entries without it retain block-reference substitution. Rebuilt on `session_start`, including both relocation sets and the literal flag. |
 | `context-prune-diagnostic` | `pruneMessages` / `applyChainCompressions` / `chain-compressor.compressEligible` / idle cleanup in `index.ts` (via `DiagnosticSink.report`, `src/diagnostics.ts`) | One entry per distinct `(kind, dedupKey)` prune-time degradation (`unresolved-range` / `range-id-mismatch` / `orphan-sweep` / `backfill-empty` / `idle-cleanup-failed`). Never in LLM context; deduped in-memory; reset on `session_start` and `session_tree`. Surfaced on the footer status widget as `diag u<N>/m<N>/o<N>/b<N>/i<N>`. See [Diagnostics](#diagnostics). |
 | `context-prune-flush-metrics` | `flushPending` (end of every non-concurrent attempt, single `finally` emit site, outside the chain-compression try/catch) | One entry per flush attempt, all outcomes (incl. `empty`/`error`), except a flush cut short by `session_shutdown`, which writes nothing: trigger, batch counts, `stubCount` (tool calls newly made stub-eligible by the flush: dedup aliases on processed batches plus calls from actually-indexed batches; `0` when nothing was indexed or aliased), and the pre-flush `ContextMetricsSnapshot` (open-cycle thinking, largest-chain share, frontier gap). Append-only observability log - never in LLM context, never reconstructed on `session_start`. |
 
@@ -477,11 +477,11 @@ Every time you prune, you **rewrite the prefix**. The message that was previousl
 
 The insight is simple: **batch many tool turns, then prune once**. Everything before the prune point stays in the prefix cache and remains cacheable. Only the new suffix (since the last prune) needs fresh computation.
 
-### ASCII: Batch pruning (`agent-message` mode)
+### ASCII: Batch pruning (`agent-message` grouping)
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
-│  agent-message MODE — BATCH THEN PRUNE (RECOMMENDED)                    │
+│  BATCH THEN PRUNE                                                       │
 ├─────────────────────────────────────────────────────────────────────────┤
 │                                                                         │
 │  ┌─────────────────────────────────────────────────────────────────┐    │
@@ -567,12 +567,9 @@ graph LR
 
 ### Cache impact trade-off
 
-| Mode | Cache Busts per 5 Turns | Context Reclaimed | Recommended for |
-|---|---|---|---|
-| `agent-message` | 1 | After batch | **Default** — best balance |
-| `on-demand` | 0–1 | When you say so | Maximum cache preservation |
+With pruning enabled, flushing is automatic. Grouping is always `agent-message`: consecutive batches with the same `userTurnGroup` merge into one batch for the span from a user message to the final reply. A batch without a group stays separate. In the example above, one flush rewrites the prefix once instead of after each tool turn.
 
-The final `agent-message` flush runs off the run's critical path. pi emits `agent_settled` once a run has fully ended with no retry, compaction, or queued continuation pending; pi-condense arms the flush there and starts it `SETTLED_FLUSH_DELAY_MS` (1.5 s) later, with session delivery (flush trigger `settled`). The session is idle by then, so the flush holds neither the run's end nor an orchestrator waiting on a child's result.
+In sessions with a UI, the final flush runs off the run's critical path. pi emits `agent_settled` once a run has fully ended with no retry, compaction, or queued continuation pending; pi-condense arms the flush there and starts it `SETTLED_FLUSH_DELAY_MS` (1.5 s) later, with session delivery (flush trigger `settled`). The session is idle by then, so the flush holds neither the run's end nor an orchestrator waiting on a child's result.
 
 | Event after the run settles | What the flush does |
 |---|---|
@@ -581,15 +578,14 @@ The final `agent-message` flush runs off the run's critical path. pi emits `agen
 | `session_shutdown` during the summarizer call | Aborts; no entry is written, flush-metrics included, and the handler does not wait for the call |
 | `session_shutdown` during chain compression | Aborts the fuse call; the batch summaries already written stand, and no backfill index, chain or flush-metrics entry follows |
 | `session_before_tree` or `session_before_compact` | Cancels, and waits for a running flush to return unprocessed batches to the pending queue; written summaries and the frontier stand |
-| `/pruner compact` | Waits for a running flush, so the two never compress the same chain; during the delay it drops the armed flush, and the next prompt runs it |
 | `before_agent_start` during the delay | Cancels the timer and flushes now, before the run's first request (trigger `next-prompt`) |
 | `before_agent_start` during the summarizer call | Waits for the rest of that flush; no second request is sent |
 
 The delay exists because pi exposes no earlier sign that a session is about to end: an orchestrator asks a finished child to shut down within milliseconds of its result, and interactive pi drains terminal input for up to 1 s before it emits `session_shutdown`. After a canceled flush, batches not yet summarized stay pending for the [reload rearm](#reload-rearm). Batch summaries and the frontier written before an abort during chain compression stand and are not summarized again. Recovered work flushes as `rearmed` at the next prompt in sessions with a UI; no-UI prompt-start flushing requires new queued batches. A prompt that waited on a flush that failed does not retry it; the batches wait for the next trigger.
 
-`session_shutdown` ends flushing for that runtime, whatever the trigger. pi delivers events to a runtime until every extension's shutdown handler has returned, so a prompt or a turn can still reach the outgoing session, and pi may replace the session file once they have. After the event no flush starts (`before_agent_start`, the `turn_end` triggers, `/pruner now`), and a flush already in flight from any of them aborts as the settled one does: it releases the prompt that waited on it and appends nothing, so no late entry lands in the outgoing session.
+`session_shutdown` ends flushing for that runtime, whatever the trigger. pi delivers events to a runtime until every extension's shutdown handler has returned, so a prompt or a turn can still reach the outgoing session, and pi may replace the session file once they have. After the event no flush starts (`before_agent_start` or the `turn_end` triggers), and a flush already in flight from any of them aborts as the settled one does: it releases the prompt that waited on it and appends nothing, so no late entry lands in the outgoing session.
 
-Queued follow-ups continue the current run without `agent_settled` or `before_agent_start`, so between a reply and a queued follow-up only the `turn_end` budget/delta/frontier-gap triggers flush; those still summarize mid-run in every mode. A session without a UI arms no flush at `agent_settled`: see [Rolling window](#rolling-window).
+Queued follow-ups continue the current run without `agent_settled` or `before_agent_start`, so between a reply and a queued follow-up only the `turn_end` budget/delta/frontier-gap triggers flush. A session without a UI arms no flush at `agent_settled`: see [Rolling window](#rolling-window).
 
 > **Everything before the previous pruning point stays in the prefix cache.** The cached prefix is the stable foundation; only the new suffix (recent turns since last prune) changes per request.
 
@@ -597,7 +593,7 @@ Queued follow-ups continue the current run without `agent_settled` or `before_ag
 
 ## Pre-flush Pipeline & Safeguards
 
-`flushPending` runs a deterministic pipeline BEFORE any summarizer LLM call. Each step is configurable and each one can drop a batch entirely, in which case the prune frontier still advances so the same tool calls are not reconsidered next flush.
+The protection lists live under `condense` in `settings.json`. The other safeguards use [fixed built-in values](doc/configuration.md#fixed-behavior). When `flushPending` skips a batch, it advances the frontier without sending a skip notification.
 
 ```
 captured batches (from turn_end or session scan)
@@ -608,25 +604,25 @@ captured batches (from turn_end or session scan)
   │     tool calls whose toolName is in protectedTools, OR whose args.path
   │     matches any protectedPaths glob, never enter the batch
   │
-  ├─ 2. Eager single-result spill     (config: spillThreshold, default 65536)
-  │     turn_end: single result >= spillThreshold chars → write sidecar;
+  ├─ 2. Eager single-result spill
+  │     turn_end: single result >= 65,536 chars → write sidecar;
   │     index immediately via addBatch (no LLM); pruner emits file-pointer stub;
   │     dedup precedence: protected → dedup → spill (duplicate → alias, no second file)
   │
   ├─ 3. Frontier trim                 (drop tool calls already past the frontier)
   │
-  ├─ 4. Content-hash dedup            (config: dedupByContentHash, default ON)
+  ├─ 4. Content-hash dedup
   │     identical (toolName, normalize(resultText)) → alias of original;
   │     no LLM call; persist as context-prune-dedup-alias
   │
-  ├─ 5. Trivial-batch skip            (config: minBatchChars, default 2000)
-  │     batches whose remaining raw chars < threshold → skip; no LLM call;
+  ├─ 5. Trivial-batch skip
+  │     batches whose remaining raw chars < 2,000 → skip; no LLM call;
   │     leave originals in context; advance frontier
   │
   ├─ 6. Summarizer LLM call           (parallel: one call per batch)
   │     resolveModel + summarizeBatch / summarizeBatches
   │
-  └─ 7. Oversized post-check          (summary >= raw? → skip; advance frontier)
+  └─ 7. Oversized post-check          (summary > raw? → skip; advance frontier)
 ```
 
 The outcome label written into `context-prune-frontier` is one of `summarized`, `skipped-deduped`, `skipped-trivial`, or `skipped-oversized` so the audit trail captures *why* a range was passed over.
@@ -654,11 +650,11 @@ Implementation: `src/pruner.ts` `pruneMessages(messages, indexer)` returns `{ me
 
 A tool call is protected if its `toolName` is in `protectedTools`, its `args.path` (string) matches any glob in `protectedPaths`, or its result's recorded nested calls (`nestedCalls.calls`) include a name or path matching the same rules. This covers reads made inside codemode scripts and any other tool carrying `nestedCalls`, without a tool-name restriction. An incomplete nested-call record (`nestedCalls.complete === false`) protects the whole result unconditionally, even with both configuration lists empty. The recorder marks a record incomplete when arguments exceed 8 KiB per call or 32 KiB total, calls exceed 256, or a call is still running when the script ends; even a script that reads nothing protected can therefore stay verbatim. Nested call status does not affect matching.
 
-Protected calls are filtered out **at capture time** - they never enter the `pendingBatches` queue, summarizer, new index entries, or oversized spill, so their raw `ToolResultMessage` stays inline verbatim even above `spillThreshold`. Inside newly compressed chains their outputs relocate verbatim as `<protected-output>` without blocking compression. A protected call whose own arguments carry a string `path` can be superseded when a later protected call on the same path covers its delivered lines and the cadence gate allows it (below). A call protected only through its recorded nested calls, such as a scripted read, stays verbatim and is not stubbed by a later read of the same path.
+Protected calls are filtered out **at capture time** - they never enter the `pendingBatches` queue, summarizer, new index entries, or oversized spill, so their raw `ToolResultMessage` stays inline verbatim even above the spill threshold. Inside newly compressed chains their outputs relocate verbatim as `<protected-output>` without blocking compression. A protected call whose own arguments carry a string `path` can be superseded when a later protected call on the same path covers its delivered lines and the cadence gate allows it (below). A call protected only through its recorded nested calls, such as a scripted read, stays verbatim and is not stubbed by a later read of the same path.
 
 **`protectedTools: string[]`** (default `[]`) - allowlist of tool names. Covers tools whose output is a small handle that must be reused byte-for-byte (e.g. a session-id) or planning tools like `todowrite` / `todoread`.
 
-**`protectedPaths: string[]`** (default `["**/skills/**/*.md", "**/gauntlet-overrides.md", "**/gauntlet.md"]`) - glob list matched against direct and recorded nested `args.path`. Designed for skill files that carry multi-step workflow gates; summarizing them is categorically lossy. Non-string or missing `path` arguments never match. Set `[]` to disable path matching only; nested tool-name matches and incomplete-record protection remain active. Edit with `/pruner protected-paths`.
+**`protectedPaths: string[]`** (default `["**/skills/**/*.md", "**/gauntlet-overrides.md", "**/gauntlet.md"]`) - glob list matched against direct and recorded nested `args.path`. Designed for skill files that carry multi-step workflow gates; summarizing them is categorically lossy. Non-string or missing `path` arguments never match. Set `[]` to disable path matching only; nested tool-name matches and incomplete-record protection remain active. Edit both lists in `settings.json`; `/pruner settings` shows them read-only.
 
 Glob contract: full-path match against the raw `args.path` string with `\` normalized to `/`. `*` and `?` match within a segment (no `/`); `**` crosses segments; `**/` also matches zero directories (so `**/SKILL.md` matches a bare relative `SKILL.md`). Case-sensitive. All other characters are regex-escaped literals.
 
@@ -687,13 +683,13 @@ For a file of 3000 lines, "capped" means pi truncated the output:
 
 Once activated by the cadence gate below, a candidate becomes the one-line stub `[Superseded: <path> was read again later in this conversation - see the newer read. Re-read the file if this earlier content is needed.]`. The stub keeps `toolCallId`/`toolName`/`timestamp`, so pi-ai's orphan repair never fires; the assistant `toolCall` block is untouched. A call without a paired result never participates. Recovery is "re-read the file" - no `t<N>` ref. Results pair only with an open same-id call in the preceding assistant turn; each assistant turn resets the open set, and any non-assistant/non-toolResult message clears it. A paired result consumes its call, so reused provider ids never pair through a global per-id cursor.
 
-**Cadence (prompt-cache economics):** a superseded read is stubbed when the pruner is already rewriting at or before its position - `state.floor` is the earliest result timestamp phase 1 will stub on the next render (indexed batches, plus dedup aliases registered in the pre-flush pass; skipped batches' own calls set none), or the start of a chain compressed by a flush or `/pruner compact`. Five cold-cache events set `state.floor = 0` and activate all candidates: `session_start`, `session_tree`, `model_select`, `session_compact`, `thinking_level_select`. A sixth cold moment is the first human-submitted prompt after the [idle threshold](#idle-cleanup): it activates waiting superseded reads inside finished turns only, whether or not those turns can be compressed, and leaves the floor unchanged. An older read in the turn in progress keeps the state it would have without idle cleanup. Activation is session-sticky (`state.activated`, an in-memory `occKey` set cleared on `session_start`/`session_tree`); between rewrite moments a freshly superseded copy stays verbatim to avoid re-billing the tail. `isProtected` is evaluated live, so a path that stops matching `protectedPaths` leaves supersession and rejoins the normal pipeline. Supersession has no separate toggle; it is on whenever protection is. Specs: [delivered-range coverage](doc/specs/2026-10-20-multi-stage-context-retention.md#change-2-range-aware-supersession), [cadence and stub contract](doc/specs/2026-09-07-protected-path-supersede.md), and [idle cleanup](doc/specs/2026-11-17-gh-39-idle-pause-cold-cleanup.md).
+**Cadence (prompt-cache economics):** a superseded read is stubbed when the pruner is already rewriting at or before its position - `state.floor` is the earliest result timestamp phase 1 will stub on the next render (indexed batches, plus dedup aliases registered in the pre-flush pass; skipped batches' own calls set none), or the start of a chain compressed by a flush. Five cold-cache events set `state.floor = 0` and activate all candidates: `session_start`, `session_tree`, `model_select`, `session_compact`, `thinking_level_select`. A sixth cold moment is the first human-submitted prompt after the [idle threshold](#idle-cleanup): it activates waiting superseded reads inside finished turns only, whether or not those turns can be compressed, and leaves the floor unchanged. An older read in the turn in progress keeps the state it would have without idle cleanup. Activation is session-sticky (`state.activated`, an in-memory `occKey` set cleared on `session_start`/`session_tree`); between rewrite moments a freshly superseded copy stays verbatim to avoid re-billing the tail. `isProtected` is evaluated live, so a path that stops matching `protectedPaths` leaves supersession and rejoins the normal pipeline. Supersession has no separate toggle; it is on whenever protection is. Specs: [delivered-range coverage](doc/specs/2026-10-20-multi-stage-context-retention.md#change-2-range-aware-supersession), [cadence and stub contract](doc/specs/2026-09-07-protected-path-supersede.md), and [idle cleanup](doc/specs/2026-11-17-gh-39-idle-pause-cold-cleanup.md).
 
 Names and patterns that don't match any captured tool call are silently ignored.
 
 ### Eager single-result spill
 
-`spillThreshold: number` (default `65536`) is a capture-time safeguard for outsized single tool results (e.g. a 1 MB web fetch, a full binary diff). When a single `ToolResultMessage`'s `resultText.length` reaches the threshold, the result is spilled immediately at `turn_end` — before the pending-queue trim and before any LLM call.
+At `turn_end`, a single unprotected result with `resultText.length` of 65,536 or more spills to a sidecar file before the pending-queue trim and before any LLM call.
 
 **Sidecar location:** `<sessionDir>/<sessionId>-blobs/<sanitizedToolCallId>.txt`. When that basename would exceed 255 bytes (very long provider tool-call ids), it is capped to exactly 255 bytes as `<first 234 bytes of the sanitized key>.<16-hex sha1 of the unsanitized occurrence key>.txt`; names that already fit are unchanged.
 
@@ -701,7 +697,7 @@ Names and patterns that don't match any captured tool call are silently ignored.
 
 ```
 [Spilled: <toolName> (<N> bytes). Head preview:
-<first spillPreviewBytes bytes>
+<first 2,048 bytes>
 Full output: <sidecar path>. Use context_tree_query(<shortRef>) to retrieve.]
 ```
 
@@ -709,25 +705,23 @@ Full output: <sidecar path>. Use context_tree_query(<shortRef>) to retrieve.]
 
 **Atomicity:** the sidecar is written first; only on success is the in-memory record mutated. A write failure leaves the result inline for the normal flush and is logged via `console.error` — no data is lost.
 
-**Hybrid storage:** bodies below `spillThreshold` stay inline in the `context-prune-index` session entry (portable, as before); only oversized bodies are spilled. Moving the session `.jsonl` without its `-blobs/` directory loses only the giant-blob recovery path; the stub and head preview remain in the index entry.
+**Hybrid storage:** bodies below the spill threshold stay inline in the `context-prune-index` session entry (portable, as before); only oversized bodies are spilled. Moving the session `.jsonl` without its `-blobs/` directory loses only the giant-blob recovery path; the stub and head preview remain in the index entry.
 
 ### Summarizer input window
 
-Each tool result reaches the summarizer LLM through a fixed head + tail window: results up to 8,000 chars are sent whole; longer ones are sent as their first 4,000 chars, a ` ...[N chars elided]... ` marker, and their last 4,000 chars. The prompt tells the model the elided region was removed, never that it was empty. Results at or above `spillThreshold` are spilled before any summarizer call and never windowed, unless the sidecar write fails; the result then flushes inline and is windowed like any other.
+Each tool result reaches the summarizer LLM through a fixed head + tail window: results up to 8,000 chars are sent whole; longer ones are sent as their first 4,000 chars, a ` ...[N chars elided]... ` marker, and their last 4,000 chars. The prompt tells the model the elided region was removed, never that it was empty. Results at or above the spill threshold are spilled before any summarizer call and never windowed, unless the sidecar write fails; the result then flushes inline and is windowed like any other.
 
 Why a window and not the whole result: summarizer input is paid on every flush, and budget-triggered sessions flush every turn, so an uncapped 64k-char result would cost about 16k tokens per summary and raise the chance of a `length`-stopped, unusable summary. Why head + tail and not head only: the facts a summary most often needs - the error at the end of a test run, the newest rows of a log - sit at the tail. The constants are internal, not settings; the fixed total is the per-result cost ceiling. The indexer keeps the full result; `context_tree_query` is unaffected.
 
-### Trivial-batch skip (minBatchChars)
+### Trivial-batch skip
 
-`minBatchChars: number` (default `2000`) is a pre-flush guard against "summary would be roughly the same size as the input" cases. If the total raw `resultText` across a batch is below the threshold, the batch is skipped: no summarizer LLM call, no `context-prune-index` entry, no `context-prune-summary` injection. The frontier still advances, so the same tool calls are not reconsidered next flush.
+If the remaining raw `resultText` in a batch totals fewer than 2,000 characters, the batch skips summarization. There is no LLM call, `context-prune-index` entry, or `context-prune-summary` injection for those results. The frontier still advances.
 
-Why it exists: a short LLM summary like "Tool X did Y" is itself ~50–150 chars per call. For a 200-byte file read or an `ls` of a short directory, the summary is the same size or larger than the input — the post-call `skipped-oversized` mechanism would catch it anyway, but only after the LLM round-trip and the cost. `minBatchChars` short-circuits the obvious cases at zero LLM cost.
-
-Set `minBatchChars: 0` to disable. The default `2000` skips obvious trivial batches (`git status`, small file reads, short directory listings) without affecting realistic tool outputs; batches under 2,000 chars compress to only about 44% of their size when summarized (the per-call bullet scaffolding dominates), against about 7% for a typical session, so summarizing them costs an LLM call for little context saved. Edit with `/pruner min-batch-chars <n>` or via the settings overlay.
+A short summary costs about 50-150 characters per call. For a small file read or a short directory listing, the summary can be as large as the input. Skipping these batches avoids paying for a summary that the oversized check would discard.
 
 ### Content-hash dedup
 
-`dedupByContentHash: boolean` (default `true`) catches re-reads of already-pruned tool outputs at zero LLM cost.
+Content-hash dedup catches re-reads of already-pruned tool outputs at zero LLM cost.
 
 Mechanism:
 
@@ -747,13 +741,9 @@ Image blocks enter `resultText` as leading marker lines `[image returned: <mimeT
 
 Typical wins: re-reading an unchanged file, repeated `git status` / `ls`, retries of the same command. v1 only matches against records **already in the indexer** (cross-flush dedup); intra-flush dedup is deferred so canonicals that get skipped as oversized / trivial never produce dangling aliases.
 
-Edit with `/pruner dedup on|off|status` or the settings overlay.
-
 ### Oversized summary skip
 
-Last-resort safeguard: if the summarizer LLM produces a summary longer than the raw tool-result text it would replace, the batch is left untouched — the original tool results stay in context, no summary is injected, and the frontier still advances so the next prune attempt starts after this range instead of retrying it. The `quietOversizedSkips` config silences the info notification (the skip itself still happens).
-
-This is rare in practice once `minBatchChars` is on, because the cases where summarization makes things bigger are exactly the cases the trivial-batch skip already catches earlier.
+If the summary including its recovery refs is longer than the raw results it would replace, the originals stay in context. The frontier advances silently without injecting the summary or retrying the same range at the next flush.
 
 ### Frontier persistence
 
@@ -763,11 +753,9 @@ The frontier's `lastAttemptedTurnIndex` uses a session-wide numbering domain: it
 
 ### Other UI / observability features
 
-- **Tree browser (`/pruner tree`):** interactive, foldable tree of pruned tool calls grouped under their summaries. `Ctrl-O` on a summary node opens the full markdown summary in a bordered overlay.
 - **Configurable summarizer thinking (`summarizerThinking`):** trade summary cost / latency for quality (`off` / `minimal` / `low` / `medium` / `high` / `xhigh`). `default` omits the option entirely so the provider chooses.
 - **Cumulative stats:** `context-prune-stats` entries track input/output tokens and cost of every summarizer call; full detail surfaces in `/pruner stats`. Cost is also emitted on the `cost:external` pi.events channel for external aggregators (cumulative per session, live only).
 - **Live reclaim ratio:** measured once per `pruneMessages` call via `sizeMessages(messages)` = the sum of `charsOf(message)` (`src/context-metrics.ts`): whole-message JSON chars with each image block priced at a flat 1,600 tokens (6,400 chars) instead of its base64 length, the same estimate the frontier-gap trigger uses. This compares the input array before pruning to the result after. Estimated tokens = chars / 4. The measurement covers all five phases in a single point (stub-replace, supersede, argument-purge, chain-range-prune, orphan-sweep); appears on the status line as `│ prune: ON · 92.0k->14.0k (-85%)` once at least one prune has occurred (the leading `│` keeps the segment visually isolated in the shared footer, load-order independent - there is no trailing divider, since the footer's own space-join between segments already provides one).
-- **Live progress for `/pruner now`:** an `aboveEditor` widget shows one row per pending batch with braille spinner, streamed summary-char count, and ✓ / ⚠ status.
 
 ### Summarizer outage fallback
 
@@ -891,7 +879,7 @@ ACON demonstrates that **compression not only saves tokens but can improve agent
 
 ### Token-budget auto-flush trigger
 
-`autoBudgetThreshold` (default `null`) is an ADDITIONAL flush trigger orthogonal to `pruneOn`. When set to a fraction in `(0, 1]`, the extension evaluates context usage at the end of every tool-using turn; when `tokens` reaches `min(MAX_BUDGET_WINDOW, threshold * contextWindow)` - i.e. the configured share of the model's window, or 300,000 tokens, whichever comes first - all pending batches are flushed immediately regardless of the configured `pruneOn` mode.
+`autoBudgetThreshold` (default `null`) lets a tool-using turn trigger a flush before the run settles. For a fraction in `(0, 1]`, all pending batches flush when `tokens` reaches `min(MAX_BUDGET_WINDOW, threshold * contextWindow)` - the configured share of the window or 300,000 tokens, whichever comes first.
 
 **Why we compute this ourselves rather than using `ContextUsage.percent`:** the provider's `percent` field is a 0-100 value, and both it and `tokens` are `null` immediately after a provider-side compaction. Comparing `tokens` against a token level we derive ourselves keeps the unit unambiguous and is independently null-safe - a `null` tokens value makes the trigger a no-op until usage is reported again. Note this trigger never divides: the fraction form (`tokens / min(contextWindow, MAX_BUDGET_WINDOW)`) belongs to `usageFraction` and the delta trigger below, and reading the threshold as a share of a capped window would be wrong - on a 1M-window model, `0.4` fires at 300,000 tokens, not at 120,000.
 
@@ -983,35 +971,33 @@ Any other outcome - zero or multiple matches on either boundary, `finalAssistant
 
 **Drops are role-restricted**, not index-membership-restricted: inside an accepted range, only `assistant`, `toolResult`, and per-batch-summary (`custom`, `context-prune-summary`) messages are removed. `user`-role messages inside the range - including the already-inserted `<compressed-chain>` synthetic, which is itself `role: "user"` - and any third-party `custom_message` entries survive untouched. An idle entry (`literalSummary: true`) removes a per-batch summary by coverage only, so a summary that sits inside its range but covers an earlier interrupted turn stays. A removed `toolResult` listed in the entry's `protectedToolCallIds` or `stubbedToolCallIds` leaves its text in the synthetic ([Protected-output relocation](#protected-output-relocation)). Preserving the synthetic is what makes re-application idempotent: calling `applyChainCompressions` a second time with the same entries sees its own synthetic already present (matched by `blockId`) and skips re-inserting it.
 
-**Per-batch summary suppression is coverage-based, not index-membership-based.** Under `batchingMode: "agent-message"` a per-batch summary is appended *after* `finalAssistantTimestamp`, i.e. outside the resolved range. Suppressing it by index membership would miss it entirely, so suppression instead checks whether the summary's own `toolCallRefs` overlap the set of ids actually dropped in this pass (`perBatchSummaryOverlapsDropped`).
+**Per-batch summary suppression is coverage-based, not index-membership-based.** With `agent-message` grouping, a per-batch summary is appended *after* `finalAssistantTimestamp`, i.e. outside the resolved range. Suppressing it by index membership would miss it entirely, so suppression instead checks whether the summary's own `toolCallRefs` overlap the set of ids actually dropped in this pass (`perBatchSummaryOverlapsDropped`).
 
 **Diagnostic cross-check.** Each accepted entry also carries `droppedToolCallIds` from detection time. At render time the ids actually inside the resolved range are compared against that recorded set purely as a health check - a mismatch never changes what gets dropped (the range always wins) but emits a `range-id-mismatch` diagnostic, surfacing drift between detection-time and render-time state without ever acting on it.
 
 ### Rolling window
 
-`chainCompression.rollingWindow` (default `3`) controls how many recently-closed chains stay raw, and `chainCompression.minBatchChains` (default `5`) sets the warm batch gate for eligible chains older than that window.
+The rolling window keeps the three most recently closed chains raw. The open chain does not count. A warm flush compresses all older writable chains together once at least five are waiting.
 
-- With defaults (`rollingWindow: 3`, `minBatchChains: 5`): the three most-recently-closed chains stay raw (the open/live chain is never counted), and eligible older chains accumulate while 1-4 writable chains wait (turns 4-7 stay chain-uncompressed while per-batch tool-result shortening continues). The first qualifying warm flush observing 8 closed tool-using chains crosses the gate and compresses the 5 oldest eligible chains together in one flush while keeping the newest 3 raw. If more than `minBatchChains` writable chains wait (for example after reload or lowering the threshold), all waiting eligible chains compress together in that flush. Set `minBatchChains: 1` to restore per-flush warm compression.
+- **Example:** with seven closed, eligible tool-using chains, the oldest four wait while per-batch shortening continues. With eight, the next warm flush compresses the oldest five. If more than five are waiting after a reload, the flush compresses them all.
 - **Writable-chain counting:** uncovered, unindexed fully-protected chains and unchanged structural no-work skips (`backfill-empty` or unresolvable ranges) are excluded from the waiting count so repeated no-work skips cannot collapse the batch gate back into 1-chain rewrites. Protected chains with existing summary coverage or index records still count and compress. Warm gating is provider-agnostic and uses no provider-specific cache-breakpoint heuristics.
-- `/pruner now` honors `minBatchChains` during warm flushes.
-- `/pruner compact` bypasses both `rollingWindow` and `minBatchChains` and compresses every eligible closed chain immediately (retroactive).
-- [Idle cleanup](#idle-cleanup) also bypasses both `rollingWindow` and `minBatchChains`, including the newest three chains, before the first request of a human-submitted prompt after a long pause. Unlike `/pruner compact`, it never fuses summaries.
+- [Idle cleanup](#idle-cleanup) bypasses both limits and includes the newest three closed chains. It never fuses summaries.
 
-**Sessions without a UI.** pi-condense treats `ctx.hasUI === false` sessions (`pi -p`, `--mode json`, an SDK host with no UI context) as single-prompt and arms no final flush when their run settles: a single-prompt print child has no later call to read the pruned context. A multi-message print run or headless SDK host flushes the previous run's pending work at `before_agent_start` of each later prompt, and can add the `turn_end` budget/delta/frontier-gap triggers (`autoBudgetThreshold`, `budgetTurnDelta`, `frontierGapThresholdTokens`) to prune mid-run. Both flush points run after pi has persisted the run's final assistant message, so `getBranch()` already closes the newest chain and the window is exactly K.
+**Sessions without a UI.** pi-condense treats `ctx.hasUI === false` sessions (`pi -p`, `--mode json`, an SDK host with no UI context) as single-prompt and arms no final flush when their run settles: a single-prompt print child has no later call to read the pruned context. A multi-message print run or headless SDK host flushes the previous run's pending work at `before_agent_start` of each later prompt, and can add the `turn_end` budget/delta/frontier-gap triggers (`autoBudgetThreshold`, `budgetTurnDelta`, `frontierGapThresholdTokens`) to prune mid-run. Both flush points run after pi has persisted the run's final assistant message, so `getBranch()` already closes the newest chain and the window covers the newest three closed chains.
 
 ### Idle cleanup
 
-With pruning and chain compression enabled in `agent-message` mode, an interactive or RPC prompt after more than `chainCompression.idleCleanupMinutes` (default `60`, or 1 hour) triggers cleanup before that run's first request. Equality does not trigger it. Extension-started runs and pauses inside an ongoing run do not trigger it. There is no separate off value: disabling pruning or chain compression, or using `pruneOn: on-demand`, disables idle cleanup. [Configuration](doc/configuration.md) lists the setting and presets.
+With pruning enabled, a human-submitted prompt after more than 60 minutes of inactivity triggers cleanup before the first request, subject to the cache lifetime below. Equality does not trigger it. Extension-started runs and pauses inside an ongoing run do not trigger it.
 
 **Pause clock.** The clock restarts at the newest assistant message or `usage` entry with `kind: "cache_warm"` on the active branch, using the entry's ISO `timestamp`, not the assistant message's numeric timestamp. Error and aborted assistant replies count too. No refresh entry, or a newest refresh in the future, means no cleanup. Reading persisted entries covers a closed-and-reopened session and follows the selected branch after navigation; no separate timer is persisted.
 
-**Declared cache lifetime.** The effective threshold is the greater of the setting and the model's declared lifetime for the active tier. `PI_CACHE_RETENTION=long` selects the long tier; every other value selects short. The handler cannot see a request's own retention override. Without a model or a declared lifetime, the setting alone decides. For an undeclared 24-hour cache, raise the setting to avoid rewriting a still-warm prefix.
+**Declared cache lifetime.** The effective threshold is the greater of 60 minutes and the model's declared lifetime for the active tier. `PI_CACHE_RETENTION=long` selects the long tier; every other value selects short. Without a model or a declared lifetime, the threshold is 60 minutes. The handler cannot see a request's own retention override.
 
 **Order and scope.** The existing prompt-start flush step runs first; idle cleanup adds no model call. It also runs without a UI, even when recovered-only work skips that flush. A flush still in flight skips cleanup for this prompt, and so does a prompt that reaches the session after its `session_shutdown`: like a flush, cleanup does not start on an outgoing session. Every eligible closed tool-using chain is compressed separately, with the existing no-tool, recovery-grace, protected-only, and unresolvable-range exceptions. A text-only close with `stopReason: "error"` or `"aborted"` is closed; a chain whose last assistant message still has tool calls stays open. Waiting superseded reads activate only inside closed chains, without lowering the supersede floor. The turn in progress renders as it would without cleanup; a trailing batch-summary message owned by a closed chain moves into that chain's body instead.
 
-**Kept word for word.** Each newly compressed chain retains its opening user message, final answer text, and every stored batch summary. Protected outputs retain their extracted text, except for a [supersession](#protected-tools--paths) candidate replaced by the superseded placeholder: any protected call with a string `path` that a later protected call on the same path fully covers, whatever its tool. An image is carried as its `[image returned: <mimeType> sha256:<8hex>]` marker, not as the original image block. Summaries are concatenated, never fused or rewritten, so skill instructions and workflow state are not subjected to a second summarization pass. The persisted `literalSummary: true` flag leaves even a resolvable `{bN}` reference as written, including after reload; manual and rolling-window entries keep their existing substitution behavior.
+**Kept word for word.** Each newly compressed chain retains its opening user message, final answer text, and every stored batch summary. Protected outputs retain their extracted text, except for a [supersession](#protected-tools--paths) candidate replaced by the superseded placeholder: any protected call with a string `path` that a later protected call on the same path fully covers, whatever its tool. An image is carried as its `[image returned: <mimeType> sha256:<8hex>]` marker, not as the original image block. Summaries are concatenated, never fused or rewritten, so skill instructions and workflow state are not subjected to a second summarization pass. The persisted `literalSummary: true` flag leaves even a resolvable `{bN}` reference as written, including after reload; rolling-window entries keep their existing substitution behavior.
 
-**Work the flush never summarized.** A zero-summary chain still gets the deterministic body and index backfill. Both zero-summary and partly summarized chains also keep every result occurrence that no batch summary covers, in `<protected-output>` blocks. An ordinary result keeps its extracted text; its occurrence key shares the persisted `protectedToolCallIds` relocation field. A capture-spilled result or a dedup alias is already a recovery stub in the request and keeps that stub word for word - the spill file path and the recovery ref it names - instead of its raw text; its occurrence key is persisted in `stubbedToolCallIds`, and a stubbed alias is left out of the index backfill so its stub keeps naming the same ref. Neither field globally protects tracker tools or changes manual or rolling-window compression. Raw retention preserves a small, latest tracker snapshot even when another batch in its chain was summarized. Already-compressed chains are not rewritten on another prompt before a reply; the reply restarts the clock.
+**Work the flush never summarized.** A zero-summary chain still gets the deterministic body and index backfill. Both zero-summary and partly summarized chains also keep every result occurrence that no batch summary covers, in `<protected-output>` blocks. An ordinary result keeps its extracted text; its occurrence key shares the persisted `protectedToolCallIds` relocation field. A capture-spilled result or a dedup alias is already a recovery stub in the request and keeps that stub word for word - the spill file path and the recovery ref it names - instead of its raw text; its occurrence key is persisted in `stubbedToolCallIds`, and a stubbed alias is left out of the index backfill so its stub keeps naming the same ref. Neither field globally protects tracker tools or changes rolling-window compression. Raw retention preserves a small, latest tracker snapshot even when another batch in its chain was summarized. Already-compressed chains are not rewritten on another prompt before a reply; the reply restarts the clock.
 
 ### Synthetic message format
 
@@ -1029,17 +1015,17 @@ The injected user message body:
 
 ### Range summary fusion
 
-For rolling-window and manual compression, `chainCompression.fuseRangeSummary` (default `true`) fuses a chain's per-batch summaries into one cohesive summary with a single summarizer call at compression time, persisted as `rangeSummaryText` and used as the synthetic body. The input is the already-pruned per-batch summary text, never raw tool output. Idle cleanup bypasses this setting and keeps stored summaries literal.
+Rolling-window compression uses one summarizer call to fuse a chain's per-batch summaries into `rangeSummaryText`, the synthetic body. The input is stored summary text, never raw tool output. Idle cleanup keeps stored summaries literal.
 
 - **Gate:** only spans with >= 2 distinct per-batch summaries are fused (nothing to fuse otherwise); single-summary spans use that summary directly.
 - **Non-fatal:** if the fusion call fails or returns empty, the entry stores no `rangeSummaryText` and the renderer falls back to the per-batch concatenation — the chain still compresses.
-- **Cost:** one extra summarizer call per multi-batch span, charged to the same summarizer model and folded into the usage stats (`rangesSummarized` counter). Set `fuseRangeSummary: false` to keep the zero-LLM concatenation.
-- **Sequential multi-chain batching and abort:** across a multi-chain warm batch, `fuseRangeSummary` calls run sequentially under the existing per-call timeout limits (`summarizerIdleTimeoutMs` / `summarizerMaxTimeoutMs`). A prompt submitted while a triggering batch flush is running awaits that single in-flight flush. If aborted mid-batch (or if a later entry append throws), already-written chains stand and are accounted for in stats and supersede-floor updates, while unwritten chains remain uncompressed and face the warm gate again.
+- **Cost:** one extra summarizer call per multi-batch span, charged to the same summarizer model and folded into the usage stats (`rangesSummarized` counter).
+- **Sequential multi-chain batching and abort:** across a multi-chain warm batch, fusion calls run sequentially under the existing per-call timeout limits (45 seconds of silence or 180 seconds total). A prompt submitted while a triggering batch flush is running awaits that single in-flight flush. If aborted mid-batch (or if a later entry append throws), already-written chains stand and are accounted for in stats and supersede-floor updates, while unwritten chains remain uncompressed and face the warm gate again.
 - **Recovery:** unchanged - the span's tool outputs stay in `context-prune-index` and are recoverable via `context_tree_query`; the raw span text stays in the session JSONL.
 
 ### Cache impact
 
-Each new chain compression invalidates the prefix cache from the affected chain's opening user message onward. The rolling window plus warm batch gate (`minBatchChains`, default `5`) amortizes those rewrites by compressing multiple accumulated chains in one flush instead of rewriting history on every turn beyond `rollingWindow`; idle cleanup (default `60` minutes) compresses finished turns when a pause indicates a cold cache, so the first return request re-caches less text. An undeclared cache lifetime longer than the threshold can still cause a warm-prefix rewrite.
+Each new chain compression invalidates the prefix cache from the affected chain's opening user message onward. The rolling window plus warm batch gate (five writable chains) amortizes those rewrites by compressing multiple accumulated chains in one flush instead of rewriting history on every turn beyond the window; idle cleanup compresses finished turns when a pause indicates a cold cache, so the first return request re-caches less text. An undeclared cache lifetime longer than the threshold can still cause a warm-prefix rewrite.
 
 ### Recovery
 
@@ -1079,7 +1065,7 @@ When `hasPerBatchSummaryCoveringAny` is false for a chain's middle ids, `compres
 
 **Fully-protected exception.** If every middle id in a zero-extractable, zero-indexed chain is protected (`chain.protectedToolCallIds` covers all of `chain.middleToolCallIds`), the chain stays on the plain `no-summary` skip with no `backfill-empty` diagnostic. Compressing would relocate every output verbatim into the synthetic body anyway (zero tokens saved), and the diagnostic would misreport a healthy span - firing on every restart for protected-heavy configs.
 
-**Known limitation.** `flushPending` returns early when there are no pending batches, before chain detection runs at all. A chain stranded in an otherwise-idle session is not healed by `/pruner now` on an empty queue - it heals on the next flush with work, immediately via `/pruner compact`, or at the first human prompt past the idle threshold.
+**Known limitation.** `flushPending` returns before chain detection when there are no pending batches. A stranded chain waits for the next flush with work that meets the warm gate or the first human prompt past the idle threshold.
 
 **Cache-prefix impact.** Same as any chain compression: rewriting the span busts the prefix cache from that chain's start-user-message onward, once. The deterministic body has no `now()` or LLM nondeterminism, so it renders byte-identical on every subsequent pass - no repeated invalidation from retries or reloads.
 
@@ -1111,9 +1097,9 @@ See `doc/specs/2026-08-12-single-chain-observability-trigger-repair.md` for the 
 
 ### Reload rearm
 
-A reload (`session_start` or `session_tree`), or enabling pruning through `/pruner on` or the Enabled toggle in `/pruner settings` (off to on), rescans the branch for completed-but-unflushed tool-call batches past the frontier (the same rescan `flushPending` itself uses, no queue reconstruction). If that rescan finds recoverable work, a transient in-memory flag arms: the next `turn_end` evaluates the budget/delta trigger even on a turn that contributes no new tool results itself, instead of silently requiring a fresh batch to reach the gate. No flush runs at reload time - arming only changes what an *existing* trigger sees: in `agent-message` mode a session with a UI flushes recovered work at `before_agent_start` on its next prompt (trigger `rearmed`), ahead of its first request. A no-UI session skips recovered-only work at prompt start; once a run queues new batches in that extension instance, a later prompt flushes both.
+A reload (`session_start` or `session_tree`), or enabling pruning through `/pruner on` or the Enabled toggle in `/pruner settings` (off to on), rescans the branch for completed-but-unflushed tool-call batches past the frontier (the same rescan `flushPending` itself uses, no queue reconstruction). If that rescan finds recoverable work, a transient in-memory flag arms: the next `turn_end` evaluates the budget/delta trigger even on a turn that contributes no new tool results itself, instead of silently requiring a fresh batch to reach the gate. No flush runs at reload time - arming only changes what an *existing* trigger sees: a session with a UI flushes recovered work at `before_agent_start` on its next prompt (trigger `rearmed`), ahead of its first request. A no-UI session skips recovered-only work at prompt start; once a run queues new batches in that extension instance, a later prompt flushes both.
 
-The flag clears the moment any flush attempt runs (any outcome) and is re-evaluated on the next reload or enable. `turn_end` captures nothing while pruning is disabled, so the enable probe puts tool results from a disabled stretch back in front of the gate; neither enable path probes while already enabled. A reload followed by total idleness - no further turns at all - gets visibility only: the footer, `/pruner status`, and the `agent_end` pending notice (`prune: recovered pending (reload)`) all reflect the recoverable work, but nothing flushes automatically. This is by design - no immediate flush at boot (print-mode sessions may die under it; a boot-time compact was not requested by the user).
+The flag clears the moment any flush attempt runs (any outcome) and is re-evaluated on the next reload or enable. `turn_end` captures nothing while pruning is disabled, so the enable probe puts tool results from a disabled stretch back in front of the gate; neither enable path probes while already enabled. A reload followed by total idleness - no further turns at all - gets visibility only: the footer, `/pruner status`, and the `agent_end` pending notice (`prune: recovered pending (reload)`) all reflect the recoverable work, but nothing flushes automatically. This is by design - no immediate flush at boot (print-mode sessions may die under it).
 
 ---
 
@@ -1163,9 +1149,9 @@ Short refs (`tN`) always resolve 1:1 - one ref, one record - and are the primary
 
 An indexed call whose result has been summarized loses its long string arguments in the same render its result is stubbed; `context_tree_query` returns both the arguments and the result.
 
-An unsummarized errored call waits `purgeErrors.cooldownTurns` assistant turns (default 2), whether or not it was indexed, so recovery through `context_tree_query` is available only when it was also indexed. A dedup alias is never shrunk: the index stores only the canonical call's arguments, and recovery on the shared ref returns those arguments, not the alias's own prompt.
+An unsummarized errored call waits two assistant turns, whether or not it was indexed, so recovery through `context_tree_query` is available only when it was also indexed. A dedup alias is never shrunk: the index stores only the canonical call's arguments, and recovery on the shared ref returns those arguments, not the alias's own prompt.
 
-**Shared gates and shape:** `purgeErrors.enabled` controls both sources. The JSON-stringified `block.arguments` body must be at least `purgeErrors.minArgChars` characters (default 500). Only strings longer than 200 characters (`PURGE_STRING_MIN_CHARS` in `src/error-purge.ts`, not configurable) shrink. Keys, JSON types, array lengths, non-string values, and strings of 200 characters or fewer survive. A qualifying body with no long string stays unchanged. Keeping the shape preserves provider schema validation while leaving short paths and commands readable.
+**Shared gates and shape:** The JSON-stringified `block.arguments` body must be at least 500 characters. Only strings longer than 200 characters (`PURGE_STRING_MIN_CHARS` in `src/error-purge.ts`, not configurable) shrink. Keys, JSON types, array lengths, non-string values, and strings of 200 characters or fewer survive. A qualifying body with no long string stays unchanged. Keeping the shape preserves provider schema validation while leaving short paths and commands readable.
 
 Both placeholders give the original string length. Neither contains a ref: for a summarized call, the paired tool-result stub carries the recovery ref.
 
@@ -1191,14 +1177,6 @@ The refusal names each matching argument path. For a legacy ref, the guard check
 ```
 [stub-replace] → [supersede] → [argument-purge] → [chain-range-prune] → [orphan-sweep]
 ```
-
-**Config keys:** persisted names stay `purgeErrors.*`; the settings overlay labels the shared toggle and size gate as argument purge and the cooldown as error-only.
-
-| Key | Default | Description |
-|---|---|---|
-| `purgeErrors.enabled` | `true` | Toggle for summarized and errored argument purge |
-| `purgeErrors.cooldownTurns` | `2` | Assistant turns to wait after an error; applies only to the errored source |
-| `purgeErrors.minArgChars` | `500` | Minimum JSON body size for either source; only strings over 200 chars inside it are replaced |
 
 ---
 
@@ -1243,28 +1221,12 @@ Prune-time degradations - an unresolvable chain range, a detection/render id mis
 | Concern | How Pruning Addresses It |
 |---|---|
 | **Context grows without bound** | Replaces raw tool outputs (~thousands of tokens) with compact summaries (~hundreds) |
-| **Signal lost in noise** | Summaries surface the key decisions and facts; raw data is demoted to on-demand query |
+| **Signal lost in noise** | Summaries surface the key decisions and facts; raw data is demoted to retrieval via `context_tree_query` |
 | **Cache performance** | Batch-then-prune (`agent-message`) minimizes cache invalidation; stub-replace keeps the pruned tail deterministic so it stays cacheable |
 | **Data availability** | `context_tree_query` recovers full original outputs at any time, including aliased duplicates |
-| **Wasted LLM calls** | Pre-flush content-hash dedup catches re-reads at zero cost; `minBatchChars` short-circuits batches too small to be worth summarizing |
+| **Wasted LLM calls** | Pre-flush content-hash dedup catches re-reads at zero cost; batches under 2,000 characters skip summarization |
 | **Plan / state churn** | `protectedTools` keeps allowlisted tool outputs verbatim across turns |
 | **Empirical benefit** | SUPO, ReSum, and ACON all show summarization improves or preserves task success while reducing context length 26–54% |
-
-### Choosing a mode
-
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                        MODE DECISION TREE                           │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                                     │
-│  "I want maximum control"                                           │
-│       └──► on-demand  + /pruner now                                 │
-│                                                                     │
-│  "I want the best balance of automation, savings, and cache hits"   │
-│       └──► agent-message  ◄── DEFAULT                               │
-│                                                                     │
-└─────────────────────────────────────────────────────────────────────┘
-```
 
 ### Recommended reading
 

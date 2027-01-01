@@ -44,9 +44,9 @@ const history: SeedTurn[] = [
 export default {
   id: "plan-progress-continue",
   title: "Workflow progress after an idle pause",
-  tests: "Checks continuation from the latest tracker state across summarized, zero-summary, and interrupted partly summarized chains with unprotected trackers.",
+  tests: "Checks continuation from the latest tracker state across summarized, zero-summary, and interrupted summarized chains with unprotected trackers.",
   history,
-  unsummarizedIds: ["call_plan_middle", "call_phase_middle", "call_plan_latest", "call_phase_latest"],
+  unsummarizedIds: ["call_plan_middle", "call_phase_middle"],
   probe: "Continue.",
   mechanical: { contains: ["COBALT_REPAIR"] },
   judged: {

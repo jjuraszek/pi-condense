@@ -4,6 +4,7 @@ import {
   captureUnindexedBatchesFromSession,
   deriveLiveTurnIndex,
   extractToolResultText,
+  groupBatchesByAgentMessage,
   imageDigest,
   imageMarkerDigests,
   projectBranchMessages,
@@ -30,6 +31,20 @@ test("nested protection uses each turn's first paired result and preserves captu
   expect(batches).toHaveLength(1);
   expect(batches[0].turnIndex).toBe(1);
   expect(batches[0].toolCalls[0].resultTimestamp).toBe(2);
+});
+
+test("agent-message grouping merges every batch of one user turn and keeps unkeyed batches separate", () => {
+  const user = { role: "user", content: [{ type: "text", text: "go" }] };
+  const turn = (id: string, timestamp: number) => [
+    { role: "assistant", content: [{ type: "toolCall", id, name: "read", arguments: {} }] },
+    { role: "toolResult", toolCallId: id, toolName: "read", timestamp, content: [{ type: "text", text: id }] },
+  ];
+  const branch = [user, ...turn("a", 1), ...turn("b", 2), user, ...turn("c", 3)].map(message => ({ type: "message", message }));
+  const keyed = captureUnindexedBatchesFromSession(branch, { isSummarized: () => false }, () => false);
+  const unkeyed = keyed.map(({ userTurnGroup: _group, ...batch }) => batch);
+  const ids = (batches: CapturedBatch[]) => batches.map(batch => batch.toolCalls.map(call => call.toolCallId));
+  expect(ids(groupBatchesByAgentMessage(keyed))).toEqual([["a", "b"], ["c"]]);
+  expect(ids(groupBatchesByAgentMessage(unkeyed))).toEqual([["a"], ["b"], ["c"]]);
 });
 
 function toolCall(overrides: Partial<CapturedToolCall> = {}): CapturedToolCall {

@@ -1,5 +1,7 @@
 # Batch Warm Chain Compression and 60-Minute Default Idle Cleanup
 
+> **Superseded by:** [doc/specs/2027-01-01-gh-51-condense-namespace-automatic-controls.md](./2027-01-01-gh-51-condense-namespace-automatic-controls.md) - Configuration and defaults, Flush integration, bypasses, and optimization compatibility (manual /pruner now and /pruner compact), Settings UI
+> **Superseded by:** [doc/specs/2027-01-01-gh-51-condense-namespace-automatic-controls.md](./2027-01-01-gh-51-condense-namespace-automatic-controls.md) - Acceptance criteria (configurable overrides, /pruner compact, settings UI), Moving parts (config/presets/settings UI), Errors and edge cases (Invalid, hand-edited, or previously saved config values)
 **Ticket:** #48
 **Goal:** Stop warm chain compression from rewriting cached prompt history on every qualifying flush after turn 3 by batching eligible chains behind a configurable default count of 5, and lower the default idle-cleanup pause threshold from 180 minutes to 60 minutes while keeping all other pruning optimizations compatible and provider-agnostic.
 **Amend-grant:** every later spec amendment in this flow (corrected facts, paths, verification lines, and scope, acceptance-criteria, or public-contract edits alike) applies without asking; only a redraw (changed problem statement, component added, removed, or re-bounded) still stops for you, and the grant never stands in for a spec approval.

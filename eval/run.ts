@@ -5,7 +5,7 @@ import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ModelRuntime, getAgentDir, readStoredCredential } from "@earendil-works/pi-coding-agent";
 import { InMemoryModelsStore, InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { SUBJECT_MODEL, SUBJECT_THINKING_LEVEL, SUMMARIZER_MODELS, JUDGE_MODEL, RUNS_PER_CASE, PIPELINE_SETTINGS, IDLE_PIPELINE_SETTINGS, RETRY_POLICY, concurrency, settingsHash, subjectPromptHash, corpusHash } from "./config";
+import { SUBJECT_MODEL, SUBJECT_THINKING_LEVEL, SUMMARIZER_MODELS, JUDGE_MODEL, RUNS_PER_CASE, PIPELINE_SETTINGS, RETRY_POLICY, concurrency, settingsHash, subjectPromptHash, corpusHash } from "./config";
 import { judgePromptHash } from "./judge";
 import { observe, sumMeasurements } from "./observer";
 import { renderReport, readReport, validateBaseline, assertCompatible, compareReports, compareIdleTwins, header, hasErrors, baselineEstimate, type Report } from "./report";
@@ -131,15 +131,14 @@ export async function main(args: string[], seams: MainSeams = defaults): Promise
   const options = parseArgs(args, seams.env);
   const { revision, operatorAgentDir } = await preflight(seams, options.summarizers);
   const suite = options.mode === "idle" ? "idle" : "standard";
-  const settings = suite === "idle" ? IDLE_PIPELINE_SETTINGS : PIPELINE_SETTINGS;
   const scenarioDir = join(seams.repo, suite === "idle" ? "eval/scenarios-idle" : "eval/scenarios");
   const files = (await seams.files(scenarioDir)).filter(f => f.endsWith(".ts")).sort();
   const scenarios = await Promise.all(files.map(f => seams.load(join(scenarioDir, f))));
   const corpus = corpusHash(await Promise.all(files.map(async path => ({ path, bytes: await seams.read(join(scenarioDir, path)) }))));
   const versions = seams.versions(), date = seams.now().toISOString();
   const reports: Report[] = options.summarizers.map(summarizer => ({
-    key: { SUBJECT_MODEL, subjectPromptHash: subjectPromptHash(), SUBJECT_THINKING_LEVEL, summarizer, JUDGE_MODEL, judgePromptHash: judgePromptHash(), settingsHash: settingsHash(settings), corpusHash: corpus, RUNS_PER_CASE: options.runs },
-    versions, revision, date, scenarios, jobs: [], settings: { ...settings, summarizerModel: summarizer }, change: options.change,
+    key: { SUBJECT_MODEL, subjectPromptHash: subjectPromptHash(), SUBJECT_THINKING_LEVEL, summarizer, JUDGE_MODEL, judgePromptHash: judgePromptHash(), settingsHash: settingsHash(), corpusHash: corpus, RUNS_PER_CASE: options.runs },
+    versions, revision, date, scenarios, jobs: [], settings: { ...PIPELINE_SETTINGS, summarizerModel: summarizer }, change: options.change,
   }));
   const baselines = new Map<string, Report>();
   for (const r of reports) {
