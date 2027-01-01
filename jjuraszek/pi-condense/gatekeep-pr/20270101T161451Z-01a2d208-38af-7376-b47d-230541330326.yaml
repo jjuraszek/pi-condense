@@ -1,0 +1,25 @@
+skill: gatekeep-pr
+session: 01a2d208-38af-7376-b47d-230541330326
+ts: 2027-01-01T16:14:51Z
+repo: jjuraszek/pi-condense
+items:
+  - kind: pr
+    key: "#53@cbfd096940d9fdc344105ffad52ed86d6670fb66"
+    outcome: merged
+author:
+  name: Jacek Juraszek
+  email: jacek.juraszek@gmail.com
+gauntlet_version: 9.7.12
+models:
+  - github-copilot/gemini-4-neon
+  - github-copilot/gpt-6.2-sol:medium
+  - github-copilot/gpt-6.3-astra:medium
+  - anthropic-fable/claude-fable-5-2:high
+  - github-copilot/gemini-4-neon:high
+  - anthropic/claude-opus-5-6:xhigh
+tokens:
+  input: 2581856
+  output: 311210
+  cache_read: 26981665
+  cache_write: 835133
+cost: 29.653811000000005
