@@ -1,6 +1,7 @@
 # Tool-call id collisions: positional chain drops, occurrence identity, orphan sweep
 
 > **Superseded by:** [doc/specs/2026-08-18-gh-11-orphan-sweep-barrier.md](./2026-08-18-gh-11-orphan-sweep-barrier.md) - "C. Orphan sweep" section: barrier rule and the claim that C covers the `stopReason: error|aborted` orphan path
+> **Superseded by:** [doc/specs/2027-01-01-gh-51-condense-namespace-automatic-controls.md](./2027-01-01-gh-51-condense-namespace-automatic-controls.md) - B. Occurrence identity in the indexer and summary maps (src/tree-browser.ts and src/commands.ts lookups), ChainCompressionEntry gains droppedOccurrenceKeys (persisted) (/pruner compact lookup)
 
 Issue: [jjuraszek/pi-condense#8](https://github.com/jjuraszek/pi-condense/issues/8) (issue #9 merged in as section B).
 
