@@ -239,6 +239,8 @@ function bootExtension(
     enabled?: boolean;
     pruneOn?: "agent-message" | "on-demand";
     batchingMode?: "turn" | "agent-message";
+    /** Whole settings.json content, replacing the block built from the options above. */
+    settings?: Record<string, unknown>;
   } = {},
 ) {
   const agentDir = mkdtempSync(join(tmpdir(), "pi-condense-rearm-"));
@@ -270,7 +272,7 @@ function bootExtension(
   }
   writeFileSync(
     join(agentDir, "settings.json"),
-    JSON.stringify({ contextPrune: contextPruneSettings }),
+    JSON.stringify(options.settings ?? { contextPrune: contextPruneSettings }),
   );
 
   const sessionDir = mkdtempSync(join(tmpdir(), "pi-condense-rearm-session-"));
@@ -349,6 +351,86 @@ async function boot(options?: Parameters<typeof bootExtension>[0]) {
   extension(harness.pi);
   return harness;
 }
+
+async function startupNotices(mode: string, settings: Record<string, unknown>): Promise<string[]> {
+  const { handlers, ctx, notifications } = await boot({ branch: [], settings });
+  Object.assign(ctx, { mode, hasUI: mode === "tui" || mode === "rpc" });
+  await handlers.get("session_start")!({ reason: "startup" }, ctx);
+  return notifications.filter((message) => /deprecated|unknown settings/.test(message));
+}
+
+const SILENT_MODES = ["rpc", "print", "json"];
+
+describe("legacy contextPrune fallback", () => {
+  const settings = { contextPrune: { enabled: true } };
+
+  it("warns once per TUI load to rename the key", async () => {
+    const notices = await startupNotices("tui", settings);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatch(/"contextPrune".*deprecated.*"condense"/);
+  });
+
+  it.each(SILENT_MODES)("stays silent in %s mode", async (mode) => {
+    expect(await startupNotices(mode, settings)).toEqual([]);
+  });
+
+  it("stays silent about contextPrune when condense is present", async () => {
+    expect(await startupNotices("tui", { condense: { enabled: true }, ...settings })).toEqual([]);
+  });
+});
+
+describe("settings allowlist", () => {
+  const settings = { condense: { zeta: 1, enabled: true, batchingMode: "turn" }, contextPrune: { old: 1 } };
+
+  it("names every ignored key in one TUI warning", async () => {
+    const notices = await startupNotices("tui", settings);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain('"condense"');
+    expect(notices[0]).toContain("batchingMode, zeta");
+  });
+
+  it.each(SILENT_MODES)("stays silent in %s mode", async (mode) => {
+    expect(await startupNotices(mode, settings)).toEqual([]);
+  });
+});
+
+describe("automatic-only pruning", () => {
+  it.each(["reload", "/pruner on"])("flushes recovered work after %s despite a leftover pruneOn", async (trigger) => {
+    const { handlers, commands, ctx, appended } = await boot({
+      branch: pendingBatchEntries("pending", "x".repeat(4000), Date.now()),
+      settings: { contextPrune: { enabled: trigger === "reload", pruneOn: "on-demand" } },
+    });
+    await handlers.get("session_start")!({ reason: "reload" }, ctx);
+    if (trigger !== "reload") await commands.get("pruner")!("on", ctx);
+    await handlers.get("before_agent_start")!({ prompt: "next" }, ctx);
+    expect(appended.filter((entry) => entry.type === "context-prune-index")).toHaveLength(1);
+  });
+});
+
+describe("skip notifications", () => {
+  it.each([
+    { outcome: "skipped-trivial", texts: [""], summary: "[[1:read]] summary" },
+    { outcome: "skipped-oversized", texts: ["x".repeat(2100)], summary: "y".repeat(5000) },
+    { outcome: "skipped-deduped", texts: ["z".repeat(2100), "z".repeat(2100)], summary: "[[1:read]] summary" },
+  ])("$outcome is recorded without notifying", async ({ outcome, texts, summary }) => {
+    const branch: any[] = [];
+    const { handlers, ctx, notifications, appended } = await boot({ branch });
+    const previousStream = streamImpl;
+    streamImpl = () => ({
+      async *[Symbol.asyncIterator]() {},
+      result: async () => ({ stopReason: "stop", content: [{ type: "text", text: summary }], usage: USAGE }),
+    });
+    try {
+      await handlers.get("session_start")!({}, ctx);
+      for (const [i, text] of texts.entries()) await fireTurn(handlers, ctx, branch, `skip${i}`, text, i);
+    } finally {
+      streamImpl = previousStream;
+    }
+    const metrics = appended.filter((entry) => entry.type === "context-prune-flush-metrics");
+    expect((metrics.at(-1)?.data as any).outcome).toBe(outcome);
+    expect(notifications.filter((message) => /skipped|dedup|trivial/i.test(message))).toEqual([]);
+  });
+});
 
 describe("nested protection capture", () => {
   it.each([

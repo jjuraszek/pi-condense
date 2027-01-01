@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as types from "./types.js";
 import { DEFAULT_CONFIG } from "./types.js";
 import type { ContextPruneConfig } from "./types.js";
 
@@ -16,6 +17,7 @@ import type { ContextPruneConfig } from "./types.js";
  */
 let tmpDir: string;
 let loadConfig: typeof import("./config.js").loadConfig;
+let loadConfigWithNotices: typeof import("./config.js").loadConfigWithNotices;
 let saveConfig: typeof import("./config.js").saveConfig;
 let persistConfig: typeof import("./config.js").persistConfig;
 let SettingsReadError: typeof import("./config.js").SettingsReadError;
@@ -26,6 +28,7 @@ beforeAll(async () => {
   process.env.PI_CODING_AGENT_DIR = tmpDir;
   const mod = await import("./config.js");
   loadConfig = mod.loadConfig;
+  loadConfigWithNotices = mod.loadConfigWithNotices;
   saveConfig = mod.saveConfig;
   persistConfig = mod.persistConfig;
   SettingsReadError = mod.SettingsReadError;
@@ -46,6 +49,142 @@ afterAll(async () => {
 async function writeContextPrune(overrides: Record<string, unknown>): Promise<void> {
   await writeFile(settingsPath(), JSON.stringify({ contextPrune: overrides }));
 }
+
+async function writeSettings(settings: Record<string, unknown>): Promise<void> {
+  await writeFile(settingsPath(), JSON.stringify(settings));
+}
+
+const RETAINED_KEYS = [
+  "autoBudgetThreshold",
+  "budgetTurnDelta",
+  "enabled",
+  "frontierGapThresholdTokens",
+  "maxImagesPerRequest",
+  "protectedPaths",
+  "protectedTools",
+  "showPruneStatusLine",
+  "summarizerModel",
+  "summarizerThinking",
+];
+
+describe("condense namespace load", () => {
+  it("reads settings from the condense block", async () => {
+    const condense = { enabled: true, summarizerModel: "faux/model", protectedTools: ["todo"] };
+    await writeSettings({ condense });
+    expect(await loadConfig()).toMatchObject(condense);
+  });
+});
+
+describe("legacy contextPrune fallback", () => {
+  it("applies validation and defaults and reports the legacy namespace", async () => {
+    await writeSettings({ contextPrune: { enabled: true, showPruneStatusLine: "yes" } });
+    expect(await loadConfigWithNotices()).toEqual({
+      config: { ...DEFAULT_CONFIG, enabled: true },
+      readNamespace: "contextPrune",
+      unknownKeys: [],
+    });
+  });
+});
+
+describe("condense precedence over contextPrune", () => {
+  it.each([
+    ["populated", { summarizerModel: "faux/condense" }, { summarizerModel: "faux/condense" }],
+    ["empty", {}, {}],
+    ["null", null, {}],
+    ["array", ["enabled"], {}],
+    ["primitive", "enabled", {}],
+  ])("ignores contextPrune when condense is %s", async (_label, condense, expected) => {
+    await writeSettings({ condense, contextPrune: { enabled: true, protectedTools: ["legacy"] } });
+    expect(await loadConfig()).toEqual({ ...DEFAULT_CONFIG, ...expected });
+  });
+});
+
+describe("condense-only save", () => {
+  it("writes the retained keys under condense and leaves contextPrune and other settings untouched", async () => {
+    const contextPrune = { enabled: true, pruneOn: "on-demand", custom: 1 };
+    await writeSettings({ theme: "dark", contextPrune });
+    await saveConfig({ ...(await loadConfig()), showPruneStatusLine: false });
+
+    const saved = JSON.parse(await readFile(settingsPath(), "utf8"));
+    expect(saved.theme).toBe("dark");
+    expect(saved.contextPrune).toEqual(contextPrune);
+    expect(Object.keys(saved.condense ?? {}).sort()).toEqual(RETAINED_KEYS);
+    expect(saved.condense).toMatchObject({ enabled: true, showPruneStatusLine: false });
+    expect(await loadConfigWithNotices()).toMatchObject({ readNamespace: "condense", unknownKeys: [] });
+  });
+});
+
+describe("internal tuning knobs", () => {
+  it("are fixed outside the persisted settings", () => {
+    expect(Object.keys(DEFAULT_CONFIG).sort()).toEqual(RETAINED_KEYS);
+    expect((types as Record<string, unknown>).INTERNAL_DEFAULTS).toEqual({
+      dedupByContentHash: true,
+      minBatchChars: 2000,
+      recoveryGraceTurns: 3,
+      spillThreshold: 65536,
+      spillPreviewBytes: 2048,
+      summarizerIdleTimeoutMs: 45000,
+      summarizerMaxTimeoutMs: 180000,
+      purgeErrors: { enabled: true, cooldownTurns: 2, minArgChars: 500 },
+      chainCompression: {
+        enabled: true,
+        rollingWindow: 3,
+        minBatchChains: 5,
+        idleCleanupMinutes: 60,
+        stripFinalAssistantThinking: true,
+        fuseRangeSummary: true,
+      },
+    });
+  });
+});
+
+describe("settings allowlist", () => {
+  it.each(["condense", "contextPrune"])("drops and reports unknown keys under %s, and never saves them", async (namespace) => {
+    await writeSettings({
+      [namespace]: { zeta: 1, enabled: true, pruneOn: "on-demand", chainCompression: {}, batchingMode: "turn" },
+    });
+    const loaded = await loadConfigWithNotices();
+    expect(loaded.unknownKeys).toEqual(["batchingMode", "chainCompression", "pruneOn", "zeta"]);
+    expect(Object.keys(loaded.config).sort()).toEqual(RETAINED_KEYS);
+    expect(loaded.config.enabled).toBe(true);
+
+    await saveConfig(loaded.config);
+    const saved = JSON.parse(await readFile(settingsPath(), "utf8"));
+    expect(Object.keys(saved.condense).sort()).toEqual(RETAINED_KEYS);
+  });
+
+  it.each([
+    ["enabled", "true", false],
+    ["showPruneStatusLine", 0, true],
+    ["summarizerModel", 7, "default"],
+    ["summarizerThinking", "maximum", "default"],
+    ["protectedTools", ["todo", 1], []],
+    ["protectedPaths", "**/*.md", DEFAULT_CONFIG.protectedPaths],
+    ["frontierGapThresholdTokens", 1000.9, 1000],
+    ["frontierGapThresholdTokens", 0, null],
+    ["frontierGapThresholdTokens", null, null],
+    ["autoBudgetThreshold", 1, 1],
+    ["autoBudgetThreshold", 1.5, null],
+    ["autoBudgetThreshold", null, null],
+    ["budgetTurnDelta", 0.25, 0.25],
+    ["budgetTurnDelta", 0, null],
+    ["budgetTurnDelta", null, null],
+    ["maxImagesPerRequest", 2.9, 2],
+    ["maxImagesPerRequest", 0, null],
+    ["maxImagesPerRequest", null, null],
+  ] as [string, unknown, unknown][])("normalizes %s from %p to %p", async (key, raw, expected) => {
+    await writeSettings({ condense: { enabled: true, [key]: raw } });
+    const config = await loadConfig();
+    expect(config).toEqual({ ...DEFAULT_CONFIG, enabled: true, [key]: expected } as ContextPruneConfig);
+  });
+
+  it("returns arrays that do not alias the defaults", async () => {
+    await writeSettings({ condense: {} });
+    const config = await loadConfig();
+    expect(config.protectedPaths).not.toBe(DEFAULT_CONFIG.protectedPaths);
+    expect(config.protectedTools).not.toBe(DEFAULT_CONFIG.protectedTools);
+  });
+});
 
 describe("loadConfig protectedPaths", () => {
   it("uses the defaults when unset", async () => {

@@ -1,5 +1,5 @@
 import { describe, it, expect, mock } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -41,6 +41,7 @@ function setupPrunerCommand(overrides: {
   save?: (config: ContextPruneConfig) => Promise<void>;
 } = {}) {
   let handler: (args: string, ctx: any) => Promise<void>;
+  let complete: (prefix: string) => { value: string }[];
   const notifications: { message: string; type?: string }[] = [];
   const flushCalls: any[] = [];
   let overlay: Container & { handleInput(data: string): void };
@@ -53,8 +54,9 @@ function setupPrunerCommand(overrides: {
     });
 
   const pi: any = {
-    registerCommand(_name: string, spec: { handler: (args: string, ctx: any) => Promise<void> }) {
+    registerCommand(_name: string, spec: { handler: typeof handler; getArgumentCompletions: typeof complete }) {
       handler = spec.handler;
+      complete = spec.getArgumentCompletions;
     },
     registerMessageRenderer() {},
   };
@@ -91,12 +93,116 @@ function setupPrunerCommand(overrides: {
 
   return {
     run: (args: string) => handler(args, ctx),
+    completions: () => complete("").map((item) => item.value),
     notifications,
     flushCalls,
     currentConfig,
     get overlay() { return overlay; },
   };
 }
+
+const RETAINED_SUBCOMMANDS = ["help", "model", "off", "on", "settings", "stats", "status"];
+const MANUAL_SUBCOMMANDS = ["now", "compact", "tree", "prune-on"];
+const KNOB_SUBCOMMANDS = ["min-batch-chars", "recovery-grace", "dedup"];
+const FILE_ONLY_SUBCOMMANDS = ["batching", "thinking", "protected-tools", "protected-paths"];
+const RETIRED_SUBCOMMANDS = [...MANUAL_SUBCOMMANDS, ...KNOB_SUBCOMMANDS, ...FILE_ONLY_SUBCOMMANDS];
+const RETAINED_SETTINGS = [
+  "enabled", "showPruneStatusLine", "summarizerModel", "summarizerThinking", "protectedTools", "protectedPaths",
+  "frontierGapThresholdTokens", "autoBudgetThreshold", "budgetTurnDelta", "maxImagesPerRequest",
+];
+const RETIRED_SETTINGS = [
+  "pruneOn", "batchingMode", "quietOversizedSkips", "minBatchChars", "dedupByContentHash", "recoveryGraceTurns",
+  "spillThreshold", "spillPreviewBytes", "summarizerIdleTimeoutMs", "summarizerMaxTimeoutMs", "purgeErrors",
+  "chainCompression",
+];
+const USER_DOCS = ["README.md", "doc/configuration.md"];
+const readDoc = (path: string) => readFileSync(join(import.meta.dir, "..", path), "utf-8");
+
+async function openSettings(save: (config: ContextPruneConfig) => Promise<void> = async () => {}) {
+  initTheme("dark");
+  const harness = setupPrunerCommand({ save });
+  await harness.run("settings");
+  const list = harness.overlay.children.find((child) => child instanceof SettingsList) as SettingsList;
+  const ids = (list as unknown as { items: { id: string }[] }).items.map((item) => item.id);
+  return { harness, list, ids };
+}
+
+describe("automatic-only /pruner", () => {
+  it.each(MANUAL_SUBCOMMANDS)("rejects /pruner %s as unknown", async (subcommand) => {
+    const harness = setupPrunerCommand();
+    await harness.run(subcommand);
+    expect(harness.notifications.at(-1)?.message).toContain(`Unknown subcommand: "${subcommand}"`);
+  });
+
+  it("ships no tree browser", () => {
+    expect(existsSync(join(import.meta.dir, "tree-browser.ts"))).toBe(false);
+  });
+});
+
+describe("internal tuning knobs", () => {
+  it.each(KNOB_SUBCOMMANDS)("have no /pruner %s subcommand", async (subcommand) => {
+    const harness = setupPrunerCommand();
+    await harness.run(subcommand);
+    expect(harness.notifications.at(-1)?.message).toContain(`Unknown subcommand: "${subcommand}"`);
+  });
+
+  it("have no settings overlay row", async () => {
+    const { ids } = await openSettings();
+    expect(ids.filter((id) => !RETAINED_SETTINGS.includes(id))).toEqual([]);
+  });
+});
+
+describe("retained /pruner surface", () => {
+  it("completes and explains only the retained subcommands", async () => {
+    const harness = setupPrunerCommand();
+    expect(harness.completions().sort()).toEqual(RETAINED_SUBCOMMANDS);
+    await harness.run("help");
+    const help = harness.notifications.at(-1)?.message ?? "";
+    for (const subcommand of RETAINED_SUBCOMMANDS) expect(help).toContain(`/pruner ${subcommand}`);
+    for (const subcommand of RETIRED_SUBCOMMANDS) expect(help).not.toContain(`/pruner ${subcommand}`);
+  });
+
+  it("shows the five editable controls and the two protection rows", async () => {
+    const { ids } = await openSettings();
+    expect(ids.sort()).toEqual([
+      "autoBudgetThreshold", "enabled", "protectedPaths", "protectedTools",
+      "showPruneStatusLine", "summarizerModel", "summarizerThinking",
+    ]);
+  });
+
+  it.each(["protectedTools", "protectedPaths"])("points %s at the condense block and never saves it", async (id) => {
+    const saved: ContextPruneConfig[] = [];
+    const { harness, list } = await openSettings(async (config) => { saved.push(config); });
+    list.selectItem(id);
+    harness.overlay.handleInput(" ");
+    const rendered = harness.overlay.render(400).join("\n");
+    expect(rendered).toMatch(/condense.*settings\.json/);
+    expect(rendered).not.toContain("/pruner protected-");
+    expect(saved).toEqual([]);
+  });
+});
+
+describe("namespace documentation", () => {
+  it.each(USER_DOCS)("%s names condense and the deprecated contextPrune fallback", (path) => {
+    const doc = readDoc(path);
+    expect(doc).toContain('"condense"');
+    expect(doc).toMatch(/contextPrune.*(deprecated|read-only)|(deprecated|read-only).*contextPrune/i);
+  });
+});
+
+describe("retained surface documentation", () => {
+  it.each(USER_DOCS)("%s names no retired command or setting", (path) => {
+    const doc = readDoc(path);
+    const retired = [...RETIRED_SUBCOMMANDS.map((subcommand) => `/pruner ${subcommand}`), ...RETIRED_SETTINGS];
+    expect(retired.filter((name) => doc.includes(name))).toEqual([]);
+  });
+
+  it("doc/configuration.md covers every retained command and setting", () => {
+    const doc = readDoc("doc/configuration.md");
+    const retained = [...RETAINED_SUBCOMMANDS.map((subcommand) => `/pruner ${subcommand}`), ...RETAINED_SETTINGS];
+    expect(retained.filter((name) => !doc.includes(name))).toEqual([]);
+  });
+});
 
 describe("/pruner settings descriptions", () => {
   initTheme("dark");
