@@ -1,5 +1,6 @@
 # Uncovered-chain deterministic compression with recoverability backfill
 
+> **Superseded by:** [doc/specs/2027-01-01-gh-51-condense-namespace-automatic-controls.md](./2027-01-01-gh-51-condense-namespace-automatic-controls.md) - Architecture (/pruner compact call site), Data flow (/pruner compact), Acceptance criteria (/pruner compact)
 Fixes [jjuraszek/pi-condense#10](https://github.com/jjuraszek/pi-condense/issues/10).
 
 ## Problem

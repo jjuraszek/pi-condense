@@ -1,5 +1,6 @@
 # Remove underdeveloped `pruneOn` modes (→ v1.0.0)
 
+> **Superseded by:** [doc/specs/2027-01-01-gh-51-condense-namespace-automatic-controls.md](./2027-01-01-gh-51-condense-namespace-automatic-controls.md) - Scope (PruneOn and on-demand), Removal inventory (PruneOn, PRUNE_ON_MODES, PROGRESS_WIDGET_ID, isPruneOn, PRUNE_MODE_GUIDANCE), Config & migration behavior
 - **Date:** 2026-05-31
 - **Branch / worktree:** `remove-prune-on-modes` (`.worktrees/remove-prune-on-modes`)
 - **Status:** spec — awaiting review

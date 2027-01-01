@@ -1,5 +1,6 @@
 # Summarizer idle timeout 45s default and failure reason in the fallback notice
 
+> **Superseded by:** [doc/specs/2027-01-01-gh-51-condense-namespace-automatic-controls.md](./2027-01-01-gh-51-condense-namespace-automatic-controls.md) - Default (DEFAULT_CONFIG.summarizerIdleTimeoutMs, SUMMARIZER_IDLE_TIMEOUT_PRESETS, config/settings/status wiring), Errors and edge cases (summarizerIdleTimeoutMs: 0 user override), Tests (DEFAULT_CONFIG, presets, /pruner status idle to)
 Date: 2026-10-22
 Status: proposed
 Ticket: jjuraszek/pi-condense#21

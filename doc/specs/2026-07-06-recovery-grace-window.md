@@ -1,6 +1,7 @@
 # Recovery grace window: render-time bounded verbatim for `context_tree_query` output
 
 > **Superseded by:** [doc/specs/2026-11-18-gh-44-codemode-recovery-grace.md](./2026-11-18-gh-44-codemode-recovery-grace.md) - the "Decision" below on which results earn grace (direct `context_tree_query` output only) is superseded by the linked spec's "One rule, widened" section: direct lookups and tool results whose recorded nested calls name `context_tree_query` qualify for the same window.
+> **Superseded by:** [doc/specs/2027-01-01-gh-51-condense-namespace-automatic-controls.md](./2027-01-01-gh-51-condense-namespace-automatic-controls.md) - Decision (configurable K), Config (ContextPruneConfig field and normalization), UI surface, Implementation (Config plumbing)
 
 ## Problem
 

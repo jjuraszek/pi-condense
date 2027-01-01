@@ -1,5 +1,6 @@
 # Nested-call protection: `protectedPaths` covers reads made inside codemode scripts
 
+> **Superseded by:** [doc/specs/2027-01-01-gh-51-condense-namespace-automatic-controls.md](./2027-01-01-gh-51-condense-namespace-automatic-controls.md) - Data flow (protectedPathsDescription wording saying 'none' disables path matching)
 **Goal:** A tool result whose recorded nested calls include a protected call (by `protectedPaths` glob or `protectedTools` name), or whose nested-call record is incomplete, is protected exactly like a direct protected call - never summarized, never indexed by a new capture (an index entry written by an older version stays stored and is not applied), kept verbatim in context - with no new configuration.
 **Amend-grant:** every later spec amendment in this flow (corrected facts, paths, verification lines, and scope, acceptance-criteria, or public-contract edits alike) applies without asking; only a redraw (changed problem statement, component added, removed, or re-bounded) still stops for you, and the grant never stands in for a spec approval.
 **Engine:** loop
