@@ -2011,16 +2011,15 @@ describe("budget flush floor (#52)", () => {
 describe("sessions without a UI (#29)", () => {
   it("still flushes mid-prompt at turn_end when ctx.hasUI is false", async () => {
     const branch: any[] = [];
-    const { handlers, ctx, appended } = await boot({ branch, ...DELTA_LEVER });
+    const { handlers, ctx, appended } = await boot({ branch, autoBudgetThreshold: 0.5, budgetTurnDelta: null });
     ctx.hasUI = false;
     await handlers.get("session_start")!({}, ctx);
-    await startUsageGrowth(handlers, ctx);
 
-    await fireTurn(handlers, ctx, branch, "tc-b", "b".repeat(800), 0);
+    await endTurn(handlers, ctx, branch, budgetSizedTurn("tc-a", "tc-b"), 0);
 
     const fm = appended.filter((e) => e.type === "context-prune-flush-metrics");
     expect(fm.length).toBe(1);
-    expect((fm[0].data as any).trigger).toBe("delta");
+    expect((fm[0].data as any).trigger).toBe("budget");
     expect((fm[0].data as any).outcome).toBe("summarized");
   });
 });
