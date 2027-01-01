@@ -7,6 +7,13 @@ Published to npm as [`pi-condense`](https://www.npmjs.com/package/pi-condense) (
 Pushing a `vX.Y.Z` tag triggers `.github/workflows/release.yml`, which runs the tests and
 publishes via OIDC trusted publishing. See `.agents/skills/release/SKILL.md`.
 
+## [Unreleased]
+
+### Changed
+
+- `autoBudgetThreshold` now flushes mid-run only when at least 20,000 estimated tokens of tool output are pending. Before, every turn above the threshold flushed, however little it had added. `budgetTurnDelta` and `frontierGapThresholdTokens` do not wait for this floor. (#52)
+- `frontierGapTokens` now counts only what the model sees: visible text plus 1,600 tokens per image, without tool-result metadata or JSON structure. `/pruner status` and `context-prune-flush-metrics` report lower values for the same session, and a configured `frontierGapThresholdTokens` is reached later. (#52)
+
 ## [2.19.2] - 2027-01-01
 
 ### Changed

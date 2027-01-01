@@ -201,7 +201,8 @@ export interface ContextPruneConfig {
    * pending batches is forced at the end of
    * any tool-using turn once context usage reaches `threshold * contextWindow`
    * tokens OR 300,000 tokens (MAX_BUDGET_WINDOW in src/budget.ts), whichever
-   * comes first. The ceiling keeps the setting
+   * comes first, AND `frontierGapTokens` is at least 20,000
+   * (MIN_BUDGET_FRONTIER_GAP in src/budget.ts). The ceiling keeps the setting
    * reachable on huge-window models, where 0.9 of 1M would mean 900k tokens; it
    * never binds on a model advertising 300k or less. An ADDITIONAL trigger on
    * top of the post-reply flush, not a replacement.

@@ -3,9 +3,9 @@
 base: ba6da28c5b73e6512ae044f2e44aaeb803c82b31
 verification: bun test src/
 checks: commands
-iterations: 3
+iterations: 4
 allowance: 10
-returned: 2 | home | 380c17668fc7d8398322a8ed431c5999d928782e
+returned: 6 | home | 76e6dc7c64508d483d6973000c424b97869245b8
 
 | row | status | attempts | evidence |
 |---|---|---|---|
@@ -14,7 +14,7 @@ returned: 2 | home | 380c17668fc7d8398322a8ed431c5999d928782e
 | 3 | done | 0 | timeout -k 30 300 bun test src/budget.test.ts src/reload-rearm.integration.test.ts src/idle-cleanup.integration.test.ts; 196 pass, 0 fail; a zero floor fails 4 tests, budget-over-rearmed labeling fails 1 |
 | 4 | done | 0 | timeout -k 30 300 bun test src/reload-rearm.integration.test.ts -t "turn_end boundary"; 8 pass, 0 fail; 19,999 holds and 20,000 flushes, 0 gate samples below the ceiling, 1 when both gates run or the sample fails |
 | 5 | done | 0 | timeout -k 30 300 bun test src/reload-rearm.integration.test.ts src/config.test.ts; 161 pass, 0 fail; delta flushes under 20,000 tokens, chains still wait until 8, the gap default stays null |
-| 6 | open | 0 | timeout -k 30 300 bun test src/commands.test.ts; 38 pass, 6 fail; settings copy and three docs lack the floor, and the footer-suffix claims remain |
+| 6 | done | 1 | timeout -k 30 300 bun test src/commands.test.ts; 44 pass, 0 fail; both settings descriptions and the three docs state the 20,000 floor and the visible estimate; no footer-suffix claim remains |
 
 ## Decisions
 
@@ -24,3 +24,4 @@ row 2 done | The budget gate now reads the same visible gap as the frontier-gap 
 row 3 done | shouldBudgetFlush now needs the usage ceiling and 20,000 pending tokens; old fixtures moved to delta or two large results. Debt: the autoBudgetThreshold comment in src/types.ts omits the floor. | Row 6 can import MIN_BUDGET_FRONTIER_GAP from src/budget.ts for the settings text; tests can reuse budgetSizedTurn, DELTA_LEVER and startUsageGrowth in src/reload-rearm.integration.test.ts.
 row 4 done | The shared sample and the floor make all eight boundary, failure and sample-count cases pass without further edits. | nothing new to build on
 row 5 done | Delta flushes still fire below 20,000 tokens, the frontier-gap default stays null, and warm chains still compress at eight; flooring delta on purpose fails 19 tests. | nothing new to build on
+row 6 done | Settings text, README, configuration, PRUNING and CHANGELOG state the 20,000-token floor and visible estimate; footer-suffix claims are gone. Debt: /pruner help omits the floor. | nothing new to build on
