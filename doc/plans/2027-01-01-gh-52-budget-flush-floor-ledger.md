@@ -25,3 +25,4 @@ row 3 done | shouldBudgetFlush now needs the usage ceiling and 20,000 pending to
 row 4 done | The shared sample and the floor make all eight boundary, failure and sample-count cases pass without further edits. | nothing new to build on
 row 5 done | Delta flushes still fire below 20,000 tokens, the frontier-gap default stays null, and warm chains still compress at eight; flooring delta on purpose fails 19 tests. | nothing new to build on
 row 6 done | Settings text, README, configuration, PRUNING and CHANGELOG state the 20,000-token floor and visible estimate; footer-suffix claims are gone. Debt: /pruner help omits the floor. | nothing new to build on
+amended | 1 item(s) | Paid eval pass criterion
