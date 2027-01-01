@@ -338,7 +338,7 @@ describe("loadConfig backward compatibility with removed thinkingStrip key", () 
     await saveConfig(config);
     const raw = await readFile(settingsPath(), "utf-8");
     const written = JSON.parse(raw);
-    expect(written.contextPrune.thinkingStrip).toEqual(stale);
+    expect(written.condense.thinkingStrip).toEqual(stale);
   });
 });
 
@@ -389,20 +389,20 @@ describe("loadConfig maxImagesPerRequest normalization", () => {
 describe("saveConfig fails closed (#15)", () => {
   const config: ContextPruneConfig = { ...DEFAULT_CONFIG, enabled: false };
 
-  it("creates settings.json containing only contextPrune when the file is absent", async () => {
+  it("creates settings.json containing only condense when the file is absent", async () => {
     await rm(settingsPath(), { force: true });
     await saveConfig(config);
     const written = JSON.parse(await readFile(settingsPath(), "utf-8"));
-    expect(Object.keys(written)).toEqual(["contextPrune"]);
-    expect(written.contextPrune.enabled).toBe(false);
+    expect(Object.keys(written)).toEqual(["condense"]);
+    expect(written.condense.enabled).toBe(false);
   });
 
-  it("preserves other top-level keys and replaces contextPrune", async () => {
-    await writeFile(settingsPath(), '{"foo":1,"contextPrune":{"enabled":true}}');
+  it("preserves other top-level keys and replaces condense", async () => {
+    await writeFile(settingsPath(), '{"foo":1,"condense":{"enabled":true}}');
     await saveConfig(config);
     const written = JSON.parse(await readFile(settingsPath(), "utf-8"));
     expect(written.foo).toBe(1);
-    expect(written.contextPrune.enabled).toBe(false);
+    expect(written.condense.enabled).toBe(false);
   });
 
   for (const [label, raw] of [
@@ -455,7 +455,7 @@ describe("persistConfig (#15)", () => {
     const calls: unknown[] = [];
     await persistConfig((message, type) => calls.push({ message, type }), config);
     expect(calls).toHaveLength(0);
-    expect(JSON.parse(await readFile(settingsPath(), "utf-8")).contextPrune.enabled).toBe(false);
+    expect(JSON.parse(await readFile(settingsPath(), "utf-8")).condense.enabled).toBe(false);
   });
 
   it("handles a save that rejects with undefined", async () => {

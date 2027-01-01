@@ -7,7 +7,7 @@ import { DEFAULT_CONFIG, PRUNE_ON_MODES, SUMMARIZER_THINKING_LEVELS } from "./ty
 
 /**
  * Settings location: the active pi agent's main `settings.json` under the
- * `contextPrune` namespace, mirroring pi's own conventions for `compaction`,
+ * `condense` namespace, mirroring pi's own conventions for `compaction`,
  * `retry`, `branchSummary`, etc. Pi's SettingsManager preserves unknown
  * top-level keys when it rewrites settings, so the namespace coexists safely
  * with pi's own settings.
@@ -25,7 +25,12 @@ export function settingsPath(): string {
 }
 
 /** Top-level key under which context-prune state lives in `settings.json`. */
-export const SETTINGS_KEY = "contextPrune" as const;
+export const SETTINGS_KEY = "condense" as const;
+
+/** Deprecated key, read only when {@link SETTINGS_KEY} is absent and never written. */
+export const LEGACY_SETTINGS_KEY = "contextPrune" as const;
+
+const VALID_CONFIG_KEYS: ReadonlySet<string> = new Set(Object.keys(DEFAULT_CONFIG));
 
 export function toPruneOn(value: unknown): PruneOn | undefined {
   return PRUNE_ON_MODES.find((mode) => mode.value === value)?.value;
@@ -147,6 +152,10 @@ export class SettingsReadError extends Error {
   }
 }
 
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /**
  * Single classifier for settings.json read outcomes. Only ENOENT means "no
  * file"; every other failure throws so a save never starts from `{}` over a
@@ -170,30 +179,44 @@ async function readJsonObject(
   } catch {
     throw new SettingsReadError(path, "invalid JSON");
   }
-  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-    return parsed as Record<string, unknown>;
-  }
+  if (isJsonObject(parsed)) return parsed;
   throw new SettingsReadError(path, "not a JSON object");
 }
 
+export interface LoadedConfig {
+  config: ContextPruneConfig;
+  /** Key the settings came from; null when neither is present. */
+  readNamespace: typeof SETTINGS_KEY | typeof LEGACY_SETTINGS_KEY | null;
+  unknownKeys: string[];
+}
+
 /**
- * Reads `<agent-dir>/settings.json` and returns the `contextPrune` block, or
- * defaults. Fail-soft: an unreadable or malformed file yields defaults, since
- * a broken settings.json is pi-wide and not this extension's to report.
+ * Reads the settings block from `<agent-dir>/settings.json`, plus what a caller
+ * may want to report about it. The namespace is chosen by key presence, so an
+ * empty or malformed `condense` still shadows `contextPrune` instead of letting
+ * stale values back in. Fail-soft: an unreadable or malformed file yields
+ * defaults, since a broken settings.json is pi-wide and not this extension's to
+ * report.
  */
-export async function loadConfig(): Promise<ContextPruneConfig> {
-  let main: Record<string, unknown> | undefined;
+export async function loadConfigWithNotices(): Promise<LoadedConfig> {
+  let settings: Record<string, unknown> = {};
   try {
-    main = await readJsonObject(settingsPath());
+    settings = (await readJsonObject(settingsPath())) ?? {};
   } catch (err) {
-    if (err instanceof SettingsReadError) return { ...DEFAULT_CONFIG };
-    throw err;
+    if (!(err instanceof SettingsReadError)) throw err;
   }
-  const namespaced = main?.[SETTINGS_KEY];
-  if (namespaced && typeof namespaced === "object" && !Array.isArray(namespaced)) {
-    return normalize(namespaced as Partial<ContextPruneConfig>);
-  }
-  return { ...DEFAULT_CONFIG };
+  const readNamespace = ([SETTINGS_KEY, LEGACY_SETTINGS_KEY] as const).find((key) => Object.hasOwn(settings, key)) ?? null;
+  const block = readNamespace === null ? undefined : settings[readNamespace];
+  const raw = isJsonObject(block) ? block : {};
+  return {
+    config: normalize(raw as Partial<ContextPruneConfig>),
+    readNamespace,
+    unknownKeys: Object.keys(raw).filter((key) => !VALID_CONFIG_KEYS.has(key)).sort(),
+  };
+}
+
+export async function loadConfig(): Promise<ContextPruneConfig> {
+  return (await loadConfigWithNotices()).config;
 }
 
 /**

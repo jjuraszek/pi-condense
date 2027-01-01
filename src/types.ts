@@ -15,11 +15,11 @@ import type { NestedToolCalls } from "@earendil-works/pi-ai";
  *   - Runtime state: Map<occurrenceKey, ToolCallRecord> rebuilt on session_start
  *   - Session metadata: pi.appendEntry("context-prune-index", IndexEntryData)
  *     stored once per summarized batch; NOT in LLM context
- *   - User config: .pi/settings.json → "contextPrune" key (JSON merge safe,
+ *   - User config: <agent-dir>/settings.json → "condense" key (JSON merge safe,
  *     Pi preserves unknown keys when rewriting settings files)
  *
  * CONFIG FORMAT (Ph1 step 4):
- *   { "contextPrune": { "enabled": false, "summarizerModel": "default", "showPruneStatusLine": true } }
+ *   { "condense": { "enabled": false, "summarizerModel": "default", "showPruneStatusLine": true } }
  *   summarizerModel: "default" = use current active model (ctx.model)
  *                   "provider/model-id" = explicit model via ctx.modelRegistry.find()
  *
@@ -280,7 +280,7 @@ export const PRUNE_ON_MODES: { value: PruneOn; label: string }[] = [
   { value: "on-demand", label: "On demand" },
 ];
 
-/** Extension config stored under the `contextPrune` key in `<agent-dir>/settings.json` (agent-dir honors `PI_CODING_AGENT_DIR`). */
+/** Extension config stored under the `condense` key in `<agent-dir>/settings.json` (agent-dir honors `PI_CODING_AGENT_DIR`). */
 export interface ContextPruneConfig {
   /** Whether to prune raw tool outputs from future LLM context */
   enabled: boolean;
@@ -378,7 +378,7 @@ export interface ContextPruneConfig {
    * protected with identical semantics to protectedTools. Default protects
    * skill files and their sibling reference docs under any `skills/` dir,
    * plus `gauntlet-overrides.md` and `gauntlet.md` files.
-   * Kill switch: set to [] in settings.json (`contextPrune.protectedPaths`).
+   * Kill switch: set to [] in settings.json (`condense.protectedPaths`).
    */
   protectedPaths: string[];
   /** Chain-level range compression for old closed chains beyond the rolling window. */

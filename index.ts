@@ -2,7 +2,7 @@
  * context-prune — Pi extension entry point
  *
  * Wires together all modules:
- *   config       — load/save <agent-dir>/settings.json `contextPrune` namespace (honors PI_CODING_AGENT_DIR)
+ *   config       — load/save <agent-dir>/settings.json `condense` namespace (honors PI_CODING_AGENT_DIR)
  *   batch-capture — serialize turn_end event into CapturedBatch
  *   summarizer   — call LLM to summarize a CapturedBatch
  *   indexer      — maintain Map<occurrenceKey, ToolCallRecord> + session persistence
@@ -15,7 +15,7 @@
 
 import { getPromptCacheTtlMs, type NestedToolCalls } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, InputSource, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { loadConfig } from "./src/config.js";
+import { LEGACY_SETTINGS_KEY, SETTINGS_KEY, loadConfigWithNotices } from "./src/config.js";
 import { capImages, imageLimitFor } from "./src/image-cap.js";
 import { captureBatch, captureUnindexedBatchesFromSession, deriveLiveTurnIndex, groupBatchesByMode, projectBranchMessages } from "./src/batch-capture.js";
 import { summarizeBatch, summarizeBatches, summarizeRange } from "./src/summarizer.js";
@@ -850,8 +850,12 @@ export default function (pi: ExtensionAPI) {
 
   // ── session_start: restore config + index + stats ────────────────────────────────
   pi.on("session_start", async (_event, ctx) => {
-    // Load config from <agent-dir>/settings.json `contextPrune` key (honors PI_CODING_AGENT_DIR)
-    currentConfig.value = await loadConfig();
+    const { config, readNamespace } = await loadConfigWithNotices();
+    currentConfig.value = config;
+    // ctx.hasUI is also true in RPC mode; this notice is for terminal sessions only.
+    if (ctx.mode === "tui" && readNamespace === LEGACY_SETTINGS_KEY) {
+      safeNotify(ctx, `pi-condense: "${LEGACY_SETTINGS_KEY}" in settings.json is deprecated; rename it to "${SETTINGS_KEY}".`, "warning");
+    }
 
     // Rebuild in-memory index from persisted session entries
     indexer.reconstructFromSession(ctx);
