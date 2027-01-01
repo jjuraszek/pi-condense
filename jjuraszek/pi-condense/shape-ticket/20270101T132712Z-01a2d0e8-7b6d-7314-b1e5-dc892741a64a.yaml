@@ -1,0 +1,26 @@
+skill: shape-ticket
+session: 01a2d0e8-7b6d-7314-b1e5-dc892741a64a
+ts: 2027-01-01T13:27:12Z
+repo: jjuraszek/pi-condense
+items:
+  - kind: ticket
+    key: "#52"
+    outcome: written
+author:
+  name: Jacek Juraszek
+  email: jacek.juraszek@gmail.com
+gauntlet_version: 9.7.12
+models:
+  - github-copilot/gemini-4-neon
+  - github-copilot/gpt-6.3-astra:medium
+  - github-copilot/grok-4.7:low
+  - github-copilot/gemini-4-neon:low
+  - github-copilot/gpt-6.3-astra:low
+  - anthropic-fable/claude-fable-5-2:low
+  - github-copilot/gpt-6.2-sol:low
+tokens:
+  input: 202995
+  output: 53768
+  cache_read: 1633073
+  cache_write: 96646
+cost: 2.9527214
