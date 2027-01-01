@@ -153,7 +153,9 @@ export async function runJob(options: JobOptions) {
     ({ session } = await createAgentSession({ cwd, agentDir, model: model!, modelRuntime: sessionRuntime, resourceLoader: loader, sessionManager: manager, noTools: "builtin", thinkingLevel: SUBJECT_THINKING_LEVEL }));
     await session.bindExtensions({ uiContext, onError: () => { extensionFailed = true; } });
     requireProof(!extensionFailed, "error:extension");
-    const expectedPrompt = `${SUBJECT_SYSTEM_PROMPT}\n\n<model>\nYou are powered by the model ${id} (provider: ${provider}).\n</model>\n\n<cwd>\n${cwd.replace(/\\/g, "/")}\n</cwd>`;
+    const modelName = model!.name || id;
+    const modelDetails = modelName === id ? `provider: ${provider}` : `id: ${id}, provider: ${provider}`;
+    const expectedPrompt = `${SUBJECT_SYSTEM_PROMPT}\n\n<model>\nYou are powered by the model ${modelName} (${modelDetails}).\n</model>\n\n<cwd>\n${cwd.replace(/\\/g, "/")}\n</cwd>`;
     const isolation = () => requireProof(JSON.stringify(session!.getActiveToolNames()) === JSON.stringify(["context_tree_query"]) && session!.systemPrompt === expectedPrompt, "error:isolation");
     isolation();
     const seededIds = options.scenario.history.flatMap(turn => turn.role === "assistant" ? (turn.toolCalls ?? []).map(c => c.id) : []);
