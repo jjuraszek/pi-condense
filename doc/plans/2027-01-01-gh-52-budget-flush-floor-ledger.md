@@ -3,17 +3,19 @@
 base: ba6da28c5b73e6512ae044f2e44aaeb803c82b31
 verification: bun test src/
 checks: commands
-iterations: 0
+iterations: 1
 allowance: 10
-returned: none
+returned: seed | home | ee05af8ecdb25de5fa8f53ba80d6e9b3025e39eb
 
 | row | status | attempts | evidence |
 |---|---|---|---|
-| 1 | open | 0 | |
-| 2 | open | 0 | |
-| 3 | open | 0 | |
-| 4 | open | 0 | |
-| 5 | open | 0 | |
-| 6 | open | 0 | |
+| 1 | open | 0 | timeout -k 30 300 bun test src/context-metrics.test.ts; 13 pass, 18 fail; the gap still counts JSON envelope and metadata chars |
+| 2 | open | 0 | timeout -k 30 300 bun test src/reload-rearm.integration.test.ts -t "share the model-visible gap"; 0 pass, 1 fail; a 1,000-token result with large details flushes past the 2,000 gate |
+| 3 | open | 0 | timeout -k 30 300 bun test src/budget.test.ts src/reload-rearm.integration.test.ts src/idle-cleanup.integration.test.ts; 184 pass, 11 fail; 3 budget.test.ts failures show no 20,000 floor, the other 8 are the row 2 and row 4 tests |
+| 4 | open | 0 | timeout -k 30 300 bun test src/reload-rearm.integration.test.ts -t "turn_end boundary"; 1 pass, 7 fail; flushes at 19,999 and on a failed snapshot, and never samples metrics at the gate |
+| 5 | open | 0 | timeout -k 30 300 bun test src/reload-rearm.integration.test.ts -t "flush shortens recent tool results while 4-7 chains wait"; 4 pass, 0 fail; guard passes before the floor exists, so the row stays open until the floor lands; null default pinned in src/config.test.ts |
+| 6 | open | 0 | timeout -k 30 300 bun test src/commands.test.ts; 38 pass, 6 fail; settings copy and three docs lack the floor, and the footer-suffix claims remain |
 
 ## Decisions
+
+row 0 done | seeded 6 rows, closed 0 on baseline | take row 1 first, its visible estimate unblocks rows 2-4; row 3 must also move old fixtures that use the budget threshold as a lever to budgetTurnDelta

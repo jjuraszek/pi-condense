@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, it, expect, jest } from "bun:test";
+import { afterEach, beforeEach, describe, it, expect, jest, spyOn } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureBatch, projectBranchMessages } from "./batch-capture.js";
+import * as contextMetrics from "./context-metrics.js";
 import { ToolCallIndexer } from "./indexer.js";
 import { StatsAccumulator } from "./stats.js";
 import { supersededStub } from "./supersede.js";
@@ -1871,6 +1872,86 @@ describe("session-wide live turn index (#16)", () => {
   });
 });
 
+describe("budget flush floor (#52)", () => {
+  // Two turns, so two distinct sub-spill results are pending: the first ends far
+  // below every trigger, the second at the usage under test.
+  async function endSecondTurn(options: {
+    tokens: number;
+    contextWindow: number;
+    secondResultChars: number;
+    frontierGapThresholdTokens?: number;
+    metricsFail?: boolean;
+  }) {
+    const branch: any[] = [];
+    const { handlers, ctx, appended } = await boot({
+      branch, autoBudgetThreshold: 0.4, budgetTurnDelta: null, frontierGapThresholdTokens: options.frontierGapThresholdTokens ?? null,
+    });
+    ctx.getContextUsage = () => ({ tokens: 10, contextWindow: options.contextWindow });
+    await handlers.get("session_start")!({}, ctx);
+    await fireTurn(handlers, ctx, branch, "tc-a", "a".repeat(40_000), 0);
+
+    ctx.getContextUsage = () => ({ tokens: options.tokens, contextWindow: options.contextWindow });
+    const metrics = spyOn(contextMetrics, "computeContextMetrics");
+    const consoleError = spyOn(console, "error").mockImplementation(() => {});
+    if (options.metricsFail) metrics.mockImplementation(() => { throw new Error("metrics failed"); });
+    try {
+      await fireTurn(handlers, ctx, branch, "tc-b", "b".repeat(options.secondResultChars), 1);
+      const flushes = appended.filter((e) => e.type === "context-prune-flush-metrics").map((e) => e.data as any);
+      return {
+        flushes: flushes.map((f) => [f.trigger, f.metrics.frontierGapTokens]),
+        metricsCalls: metrics.mock.calls.length,
+      };
+    } finally {
+      metrics.mockRestore();
+      consoleError.mockRestore();
+    }
+  }
+
+  // A started flush samples the metrics once more for its own entry, so a
+  // flushing turn makes one gate call plus one entry call.
+  it.each([
+    ["19,999 pending tokens on a 1M window", { tokens: 301_000, contextWindow: 1_000_000, secondResultChars: 39_996 }, [], 1],
+    ["20,000 pending tokens on a 1M window", { tokens: 301_000, contextWindow: 1_000_000, secondResultChars: 40_000 }, [["budget", 20_000]], 2],
+    ["usage one token below the 200k-window ceiling", { tokens: 79_999, contextWindow: 200_000, secondResultChars: 40_000 }, [], 0],
+    ["usage at the 200k-window ceiling", { tokens: 80_000, contextWindow: 200_000, secondResultChars: 40_000 }, [["budget", 20_000]], 2],
+    ["a failed snapshot", { tokens: 301_000, contextWindow: 1_000_000, secondResultChars: 40_000, metricsFail: true }, [], 1],
+    ["both gates met", { tokens: 301_000, contextWindow: 1_000_000, secondResultChars: 40_000, frontierGapThresholdTokens: 15_000 }, [["budget", 20_000]], 2],
+    ["only the frontier-gap gate met", { tokens: 301_000, contextWindow: 1_000_000, secondResultChars: 39_996, frontierGapThresholdTokens: 15_000 }, [["frontier-gap", 19_999]], 2],
+    ["a failed snapshot shared by both gates", { tokens: 301_000, contextWindow: 1_000_000, secondResultChars: 40_000, frontierGapThresholdTokens: 15_000, metricsFail: true }, [], 1],
+  ])("turn_end boundary: %s", async (_name, options, flushes, metricsCalls) => {
+    expect(await endSecondTurn(options)).toEqual({ flushes, metricsCalls });
+  });
+
+  it("gates, /pruner status, and flush metrics share the model-visible gap, and the footer shows none of it", async () => {
+    const branch: any[] = [];
+    const { handlers, commands, ctx, appended, notifications } = await boot({
+      branch, autoBudgetThreshold: null, budgetTurnDelta: null, frontierGapThresholdTokens: 2000,
+    });
+    const footer: unknown[] = [];
+    ctx.ui.setStatus = (_id: string, text?: string) => footer.push(text);
+    await handlers.get("session_start")!({}, ctx);
+
+    // Metadata alone would put the first 1,000-token result past the threshold.
+    branch.push = (...entries: any[]) => {
+      for (const entry of entries) {
+        if (entry.message?.role === "toolResult") entry.message.details = { diff: "d".repeat(40_000) };
+      }
+      return Array.prototype.push.apply(branch, entries);
+    };
+    await fireTurn(handlers, ctx, branch, "tc-a", "a".repeat(4000), 0);
+    expect(appended.some((e) => e.type === "context-prune-flush-metrics")).toBe(false);
+    await commands.get("pruner")!("status", ctx);
+    expect(notifications.at(-1)).toContain("frontier gap: 1.0k tokens");
+
+    await fireTurn(handlers, ctx, branch, "tc-b", "b".repeat(4000), 1);
+    const fm = appended.filter((e) => e.type === "context-prune-flush-metrics").map((e) => e.data as any);
+    expect(fm.map((f) => [f.trigger, f.metrics.frontierGapTokens])).toEqual([["frontier-gap", 2000]]);
+
+    expect(footer.length).toBeGreaterThan(0);
+    expect(footer.filter((text) => /gap|think|chain/i.test(String(text)))).toEqual([]);
+  });
+});
+
 describe("sessions without a UI (#29)", () => {
   it("still flushes mid-prompt on the turn_end budget trigger when ctx.hasUI is false", async () => {
     const branch: any[] = [];
@@ -2755,6 +2836,12 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
         baseTs + 3 * 3000,
         baseTs + 4 * 3000,
       ]);
+
+      if (trigger === "delta") {
+        const flushes = appended.filter((e) => e.type === "context-prune-flush-metrics").map((e) => e.data as any);
+        expect(flushes.map((f) => f.trigger)).toEqual(["delta", "delta"]);
+        for (const flush of flushes) expect(flush.metrics.frontierGapTokens).toBeLessThan(20_000);
+      }
     },
   );
 
