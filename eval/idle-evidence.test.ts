@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { checkIdleEvidence, type EvidenceIO } from "./idle-evidence";
-import { corpusHash, IDLE_PIPELINE_SETTINGS, JUDGE_MODEL, RUNS_PER_CASE, settingsHash, SUBJECT_MODEL, SUBJECT_THINKING_LEVEL, subjectPromptHash, SUMMARIZER_MODELS } from "./config";
+import { corpusHash, PIPELINE_SETTINGS, JUDGE_MODEL, RUNS_PER_CASE, settingsHash, SUBJECT_MODEL, SUBJECT_THINKING_LEVEL, subjectPromptHash, SUMMARIZER_MODELS } from "./config";
 import { judgePromptHash } from "./judge";
 import { renderReport, type Report } from "./report";
 import type { Scenario } from "./scenario";
@@ -14,8 +14,8 @@ function fixture() {
   const versions = { sdk: "1" };
   const report: Report = {
     revision: "a".repeat(40), date: "2026-11-17", versions,
-    settings: { ...IDLE_PIPELINE_SETTINGS, summarizerModel: SUMMARIZER_MODELS[0] },
-    key: { SUBJECT_MODEL, SUBJECT_THINKING_LEVEL, subjectPromptHash: subjectPromptHash(), summarizer: SUMMARIZER_MODELS[0], JUDGE_MODEL, judgePromptHash: judgePromptHash(), settingsHash: settingsHash(IDLE_PIPELINE_SETTINGS), corpusHash: corpusHash(files), RUNS_PER_CASE },
+    settings: { ...PIPELINE_SETTINGS, summarizerModel: SUMMARIZER_MODELS[0] },
+    key: { SUBJECT_MODEL, SUBJECT_THINKING_LEVEL, subjectPromptHash: subjectPromptHash(), summarizer: SUMMARIZER_MODELS[0], JUDGE_MODEL, judgePromptHash: judgePromptHash(), settingsHash: settingsHash(), corpusHash: corpusHash(files), RUNS_PER_CASE },
     scenarios,
     jobs: scenarios.flatMap(s => Array.from({ length: RUNS_PER_CASE }, (_, runIndex) => ({ scenario: s.id, runIndex, status: "ok", verdict: "pass" }))),
   };

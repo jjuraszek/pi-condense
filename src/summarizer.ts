@@ -1,13 +1,13 @@
-import type { AssistantMessage, ThinkingLevel } from "@earendil-works/pi-ai";
+import type { ThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type {
   CapturedBatch,
   ContextPruneConfig,
   SummarizerThinking,
   SummarizeBatchOptions,
-  SummarizeBatchesOptions,
   SummarizeResult,
 } from "./types.js";
+import { INTERNAL_DEFAULTS } from "./types.js";
 import { serializeBatchForSummarizer } from "./batch-capture.js";
 import { FallbackController, type FallbackTransition } from "./summarizer-fallback.js";
 
@@ -75,12 +75,6 @@ export function resolveModel(config: ContextPruneConfig, ctx: ExtensionContext):
   return found;
 }
 
-function receivedTextChars(message: AssistantMessage): number {
-  return message.content.reduce((sum, content) => {
-    return content.type === "text" ? sum + content.text.length : sum;
-  }, 0);
-}
-
 /** A summary is usable only if it has non-whitespace text and was not truncated. */
 export function isUsableSummary(llmText: string, stopReason: string): boolean {
   return llmText.trim().length > 0 && stopReason !== "length";
@@ -133,8 +127,8 @@ async function runOnce(
   ctx: ExtensionContext,
   options: SummarizeBatchOptions
 ): Promise<RunOutcome> {
-  const idleMs = config.summarizerIdleTimeoutMs;
-  const maxMs = config.summarizerMaxTimeoutMs;
+  const idleMs = options.timeouts?.idleTimeoutMs ?? INTERNAL_DEFAULTS.summarizerIdleTimeoutMs;
+  const maxMs = options.timeouts?.maxTimeoutMs ?? INTERNAL_DEFAULTS.summarizerMaxTimeoutMs;
   const timeoutController = new AbortController();
   let timedOut = false;
   let timeoutKind: "idle" | "ceiling" | null = null;
@@ -201,30 +195,16 @@ async function runOnce(
     }
     bumpIdle();
 
-    let lastReportedChars = -1;
-    options.onTextProgress?.(0);
-    const reportTextProgress = (message: AssistantMessage) => {
-      const chars = receivedTextChars(message);
-      if (chars !== lastReportedChars) {
-        lastReportedChars = chars;
-        options.onTextProgress?.(chars);
-      }
-    };
-
     const events = responseStream[Symbol.asyncIterator]();
     while (true) {
       const next = await untilAbort(events.next(), signal);
       if (next.done) break;
-      const event = next.value;
       // Reset idle on ANY event (text_* and thinking_*), not just text - a
       // reasoning-heavy model stays alive via thinking_delta and is never
       // false-aborted for being quiet on text while it reasons.
       bumpIdle();
       // Belt-and-suspenders: break early when signal fires mid-stream.
       if (options.signal?.aborted) break;
-      if (event.type === "text_start" || event.type === "text_delta" || event.type === "text_end") {
-        reportTextProgress(event.partial);
-      }
     }
 
     // If signal fired while we were iterating, propagate the abort so
@@ -232,7 +212,6 @@ async function runOnce(
     if (options.signal?.aborted) throw new Error("summarize: aborted during stream");
 
     const response = await untilAbort(responseStream.result(), signal);
-    reportTextProgress(response);
     // stopReason "aborted" means the provider cut the stream short (e.g. signal
     // fired just before the final chunk). Treat identically to the signal check
     // above — throw so the catch below can detect options.signal.aborted.
@@ -413,32 +392,8 @@ export async function summarizeBatches(
   batches: CapturedBatch[],
   config: ContextPruneConfig,
   ctx: ExtensionContext,
-  options: SummarizeBatchesOptions = {}
+  options: SummarizeBatchOptions = {}
 ): Promise<Array<SummarizeResult | null>> {
   if (batches.length === 0) return [];
-  // Single batch — delegate to the single-batch path (no extra overhead)
-  if (batches.length === 1) {
-    return [
-      await summarizeBatch(batches[0], config, ctx, {
-        signal: options.signal,
-        controller: options.controller,
-        onTextProgress: (receivedChars) => {
-          options.onBatchTextProgress?.(0, 1, batches[0], receivedChars);
-        },
-      }),
-    ];
-  }
-
-  // Multiple batches — run in parallel; each produces its own SummarizeResult
-  return Promise.all(
-    batches.map((batch, index) =>
-      summarizeBatch(batch, config, ctx, {
-        signal: options.signal,
-        controller: options.controller,
-        onTextProgress: (receivedChars) => {
-          options.onBatchTextProgress?.(index, batches.length, batch, receivedChars);
-        },
-      })
-    )
-  );
+  return Promise.all(batches.map((batch) => summarizeBatch(batch, config, ctx, options)));
 }

@@ -16,7 +16,7 @@ function corpus() {
   const root = mkdtempSync(join(tmpdir(), "replay-idle-"));
   const input = join(root, "sessions"), agent = join(root, "agent"), out = join(root, "out");
   mkdirSync(input); mkdirSync(agent);
-  writeFileSync(join(agent, "settings.json"), JSON.stringify({ contextPrune: { enabled: true, protectedTools: ["plan_tracker"] } }));
+  writeFileSync(join(agent, "settings.json"), JSON.stringify({ condense: { enabled: true, protectedTools: ["plan_tracker"] } }));
   const entries: any[] = seedEntries([
     { role: "user", text: "Start synthetic work." },
     { role: "assistant", toolCalls: [{ id: "work", name: "bash", arguments: { command: "echo ok" } }] },

@@ -1,8 +1,8 @@
 import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
-import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, type AgentSession } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, type AgentSession, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { getSystemMessageText } from "@earendil-works/pi-ai";
-import { IDLE_PIPELINE_SETTINGS, PIPELINE_SETTINGS, SUBJECT_MODEL, SUBJECT_SYSTEM_PROMPT, SUBJECT_THINKING_LEVEL, SUMMARIZER_MODELS } from "./config.js";
+import { PIPELINE_SETTINGS, SUBJECT_MODEL, SUBJECT_SYSTEM_PROMPT, SUBJECT_THINKING_LEVEL, SUMMARIZER_MODELS } from "./config.js";
 import { isProtected } from "../src/protected.js";
 import { detectChains } from "../src/chain-detector.js";
 import { seedEntries, type Scenario } from "./scenario.js";
@@ -27,11 +27,14 @@ class JobError extends Error {
 }
 const text = (content: any): string => typeof content === "string" ? content : (content ?? []).filter((c: any) => c.type === "text").map((c: any) => c.text).join("\n");
 const requireProof = (condition: unknown, reason: string) => { if (!condition) throw new JobError(reason); };
+// Binding any UI context turns ctx.hasUI on, which automatic pruning needs; mode stays "print".
+const noop = () => {};
+const uiContext = { notify: noop, setStatus: noop, setWidget: noop, setWorkingMessage: noop, setEditorText: noop } as unknown as ExtensionUIContext;
 
 function idleCalls(scenario: Scenario) {
   return scenario.history.flatMap(turn => turn.role === "assistant" ? turn.toolCalls ?? [] : []).map(call => ({
     ...call,
-    kind: isProtected(call.name, call.arguments, IDLE_PIPELINE_SETTINGS) ? "protected" : scenario.unsummarizedIds?.includes(call.id) ? "unsummarized" : "summarized",
+    kind: isProtected(call.name, call.arguments, PIPELINE_SETTINGS) ? "protected" : scenario.unsummarizedIds?.includes(call.id) ? "unsummarized" : "summarized",
   }));
 }
 
@@ -92,24 +95,47 @@ export async function runJob(options: JobOptions) {
   let shortRefs: [string, string][] = [];
   let flushMetrics: unknown[] = [];
   let extensionFailed = false;
+  // session.dispose() alone leaves the extension's settled-flush timer armed.
+  const shutdown = async () => {
+    const closing = session;
+    session = undefined;
+    if (!closing) return;
+    await closing.extensionRunner?.emit({ type: "session_shutdown", reason: "quit" });
+    closing.dispose();
+  };
   try {
     await mkdir(agentDir, { recursive: true });
     await mkdir(cwd, { recursive: true });
     requireProof((await readdir(cwd)).length === 0, "error:isolation");
     requireProof(resolve(process.env.PI_CODING_AGENT_DIR ?? "") === agentDir, "error:isolation");
     requireProof(SUMMARIZER_MODELS.includes(options.summarizer as any), "error:isolation");
-    await writeFile(join(agentDir, "settings.json"), JSON.stringify({ contextPrune: { ...(options.suite === "idle" ? IDLE_PIPELINE_SETTINGS : PIPELINE_SETTINGS), summarizerModel: options.summarizer, ...options.settings } }));
+    await writeFile(join(agentDir, "settings.json"), JSON.stringify({ condense: { ...PIPELINE_SETTINGS, summarizerModel: options.summarizer, ...options.settings } }));
     const original = options.runtime ?? await ModelRuntime.create({ authPath: join(options.operatorAgentDir, "auth.json"), modelsPath: join(options.operatorAgentDir, "models.json"), modelsStorePath: join(agentDir, "models-cache.json") });
     const observed = observe(original);
     records = observed.records;
     observed.setPhase("summarizer");
     // Agent requests carry the SDK's system message; extension summaries use a user-only context.
     // Route each invocation, since recovery can trigger another summary during the probe.
+    let gate: "closed" | "open" | JobError = "closed";
+    let refMap: ReturnType<typeof buildShortRefMap> = new Map();
+    let flushed = false;
     const sessionRuntime = new Proxy(observed.runtime, {
       get(target, key) {
-        if (key === "streamSimple" || key === "completeSimple") return (model: any, context: any, options: any) => {
-          observed.setPhase(context.messages.some((m: any) => m.role === "system") ? "subject" : "summarizer");
-          return target[key](model, context, options);
+        if (key === "streamSimple" || key === "completeSimple") return (model: any, context: any, request: any) => {
+          const subject = context.messages.some((m: any) => m.role === "system");
+          if (subject && gate === "closed") {
+            flush = performance.now() - promptStart;
+            try {
+              proveFlush(context.messages);
+              gate = "open";
+              probeStart = performance.now();
+            } catch (error) {
+              gate = error instanceof JobError ? error : new JobError("error:exception");
+            }
+          }
+          if (subject && gate instanceof JobError) throw gate;
+          observed.setPhase(subject ? "subject" : "summarizer");
+          return target[key](model, context, request);
         };
         return Reflect.get(target, key);
       },
@@ -125,29 +151,42 @@ export async function runJob(options: JobOptions) {
     const seedMessages = seeded.filter(e => e.type === "message").map(e => e.message);
     const manager = SessionManager.inMemory(cwd, undefined, seeded);
     ({ session } = await createAgentSession({ cwd, agentDir, model: model!, modelRuntime: sessionRuntime, resourceLoader: loader, sessionManager: manager, noTools: "builtin", thinkingLevel: SUBJECT_THINKING_LEVEL }));
-    await session.bindExtensions({ onError: () => { extensionFailed = true; } });
+    await session.bindExtensions({ uiContext, onError: () => { extensionFailed = true; } });
     requireProof(!extensionFailed, "error:extension");
-    const expectedPrompt = `${SUBJECT_SYSTEM_PROMPT}\n\n<cwd>\n${cwd.replace(/\\/g, "/")}\n</cwd>`;
+    const expectedPrompt = `${SUBJECT_SYSTEM_PROMPT}\n\n<model>\nYou are powered by the model ${id} (provider: ${provider}).\n</model>\n\n<cwd>\n${cwd.replace(/\\/g, "/")}\n</cwd>`;
     const isolation = () => requireProof(JSON.stringify(session!.getActiveToolNames()) === JSON.stringify(["context_tree_query"]) && session!.systemPrompt === expectedPrompt, "error:isolation");
     isolation();
-    const flushStart = performance.now();
-    try { await session.prompt("/pruner now"); } finally { flush = performance.now() - flushStart; }
-    requireProof(!extensionFailed, "error:extension");
-    const branch = manager.getBranch();
-    flushMetrics = branch.filter(e => e.type === "custom" && e.customType === "context-prune-flush-metrics").map(e => (e as any).data);
-    summaries = branch.filter(e => e.type === "custom_message" && e.customType === "context-prune-summary").map(e => ({ content: text((e as any).content), details: (e as any).details }));
-    const refMap = buildShortRefMap(branch as any);
-    shortRefs = [...refMap];
-    const indexed = new Set(refMap.values());
     const seededIds = options.scenario.history.flatMap(turn => turn.role === "assistant" ? (turn.toolCalls ?? []).map(c => c.id) : []);
-    const flushed = flushMetrics.some((m: any) => m.outcome === "summarized" && m.processedBatches >= 1) && (options.suite === "idle" ? idleFlushIndexed(options.scenario, refMap) : seededIds.every(id => indexed.has(id)));
     const [summaryProvider, summaryId] = options.summarizer.split("/");
-    const summaryStatus = classifySummarizer(records, { provider: summaryProvider, id: summaryId }, flushed);
-    requireProof(summaryStatus === "ok", summaryStatus);
-    observed.setPhase("subject");
+    const proveSummarizer = () => {
+      const status = classifySummarizer(records, { provider: summaryProvider, id: summaryId }, flushed);
+      requireProof(status === "ok", status);
+    };
+    const proveFlush = (outgoing: any[]) => {
+      requireProof(!extensionFailed, "error:extension");
+      const branch = manager.getBranch();
+      flushMetrics = branch.filter(e => e.type === "custom" && e.customType === "context-prune-flush-metrics").map(e => (e as any).data);
+      summaries = branch.filter(e => e.type === "custom_message" && e.customType === "context-prune-summary").map(e => ({ content: text((e as any).content), details: (e as any).details }));
+      refMap = buildShortRefMap(branch as any);
+      shortRefs = [...refMap];
+      // Idle cleanup backfills index refs for unsummarized calls, so only summary refs prove the flush.
+      const summaryRefs = buildShortRefMap(branch.filter(e => e.type === "custom_message") as any);
+      const indexed = new Set(refMap.values());
+      flushed = flushMetrics.some((m: any) => m.outcome === "summarized" && m.processedBatches >= 1) && (options.suite === "idle" ? idleFlushIndexed(options.scenario, summaryRefs) : seededIds.every(id => indexed.has(id)));
+      proveSummarizer();
+      if (options.suite === "idle") {
+        idleChainEntries = branch.filter(e => e.type === "custom" && e.customType === "context-prune-chain");
+        assertIdleRequest({ scenario: options.scenario, seeded: seedMessages, branch: idleChainEntries, outgoing, refMap, summaries });
+      }
+    };
     const before = manager.getBranch().length;
-    const probeStart = performance.now();
-    try { await session.prompt(options.scenario.probe); } finally { probe = performance.now() - probeStart; }
+    let probeStart: number | undefined;
+    const promptStart = performance.now();
+    try { await session.prompt(options.scenario.probe); } finally {
+      if (probeStart !== undefined) probe = performance.now() - probeStart;
+    }
+    const gated = gate as "closed" | "open" | JobError;
+    if (gated instanceof JobError) throw gated;
     requireProof(!extensionFailed, "error:extension");
     isolation();
     const first = records.find(r => r.phase === "subject");
@@ -163,12 +202,8 @@ export async function runJob(options: JobOptions) {
     const outgoing = first!.context.messages;
     const serialized = JSON.stringify(outgoing);
     const rawResults = options.scenario.history.filter(t => t.role === "result");
-    if (options.suite === "idle") {
-      idleChainEntries = manager.getBranch().filter(e => e.type === "custom" && e.customType === "context-prune-chain");
-      assertIdleRequest({ scenario: options.scenario, seeded: seedMessages, branch: idleChainEntries, outgoing, refMap, summaries });
-    }
-    else requireProof(rawResults.every(t => !serialized.includes(JSON.stringify(t.text).slice(1, -1))) && summaries.some(s => serialized.includes(JSON.stringify(s.content).slice(1, -1))) && seededIds.every(id => [...refMap].some(([ref, indexedId]) => indexedId === id && outgoing.some(m => m.role === "toolResult" && m.toolCallId === id && text(m.content) === `[Summarized in pruner summary, ref \`${ref}\`. Use context_tree_query to retrieve full output.]`))), "error:not-pruned");
-    requireProof(classifySummarizer(records, { provider: summaryProvider, id: summaryId }, flushed) === "ok", classifySummarizer(records, { provider: summaryProvider, id: summaryId }, flushed));
+    if (options.suite !== "idle") requireProof(rawResults.every(t => !serialized.includes(JSON.stringify(t.text).slice(1, -1))) && summaries.some(s => serialized.includes(JSON.stringify(s.content).slice(1, -1))) && seededIds.every(id => [...refMap].some(([ref, indexedId]) => indexedId === id && outgoing.some(m => m.role === "toolResult" && m.toolCallId === id && text(m.content) === `[Summarized in pruner summary, ref \`${ref}\`. Use context_tree_query to retrieve full output.]`))), "error:not-pruned");
+    proveSummarizer();
     requireProof(records.filter(r => r.phase === "subject").every(r => r.status === "ok" && r.requested.provider === provider && r.requested.id === id && r.answered?.provider === provider && r.answered.id === id), "error:subject");
     const messages = manager.getBranch().slice(before).filter(e => e.type === "message").map(e => (e as any).message);
     messages.forEach((m, index) => {
@@ -182,6 +217,7 @@ export async function runJob(options: JobOptions) {
       }
     });
     requireProof(finalAssistantIndex >= 0, "error:subject");
+    await shutdown();
     observed.setPhase("judge");
     const scored = await score({ scenario: options.scenario, reply, toolCalls, finalAssistantIndex, shortRefMap: refMap, summaries, runtime: observed.runtime });
     ({ status: verdict, check, reason, recovery } = scored);
@@ -189,7 +225,7 @@ export async function runJob(options: JobOptions) {
   } catch (error) {
     errorReason = extensionFailed ? "error:extension" : error instanceof JobError ? error.reason : "error:exception";
   } finally {
-    session?.dispose();
+    await shutdown();
   }
   const usage = { subject: sumMeasurements(records.filter(r => r.phase === "subject").map(r => r.measurements)), summarizer: sumMeasurements(records.filter(r => r.phase === "summarizer").map(r => r.measurements)) };
   const judgeRecords = records.filter(r => r.phase === "judge");

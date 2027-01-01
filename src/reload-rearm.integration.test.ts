@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, it, expect, jest } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { projectBranchMessages } from "./batch-capture.js";
+import { captureBatch, projectBranchMessages } from "./batch-capture.js";
+import { ToolCallIndexer } from "./indexer.js";
 import { StatsAccumulator } from "./stats.js";
 import { supersededStub } from "./supersede.js";
+import { overrideInternalDefaults } from "./test-support.js";
 import { DEFAULT_CONFIG, SETTLED_FLUSH_DELAY_MS } from "./types.js";
 
 // This must run before any module that transitively reads PI_CODING_AGENT_DIR
@@ -14,23 +16,17 @@ process.env.PI_CODING_AGENT_DIR = tmpAgentDir;
 writeFileSync(
   join(tmpAgentDir, "settings.json"),
   JSON.stringify({
-    contextPrune: {
+    condense: {
       enabled: true,
-      pruneOn: "agent-message",
-      batchingMode: "agent-message",
       autoBudgetThreshold: 0.5,
       summarizerModel: "default",
-      minBatchChars: 1,
       showPruneStatusLine: true,
-      chainCompression: {
-        enabled: false,
-        rollingWindow: 3,
-        stripFinalAssistantThinking: true,
-        fuseRangeSummary: true,
-      },
     },
   }),
 );
+
+let restoreDefaults = () => {};
+afterEach(() => restoreDefaults());
 
 let summarizerCalls = 0;
 
@@ -100,7 +96,7 @@ function defaultBranch(): any[] {
 
 // Builds `count` independent closed chains (each: user -> assistant toolCall
 // -> toolResult -> final text-only assistant), one per user turn, so each
-// becomes its own captured batch under batchingMode "agent-message" and the
+// becomes its own captured batch and the
 // chain detector (src/chain-detector.ts) sees `count` closed candidates.
 // Used by the chain-compression-failure scenario below, which needs enough
 // closed chains to clear the rolling window (hardcoded to 3 in this file's
@@ -127,8 +123,9 @@ function closedChainBranch(count: number): any[] {
   return msgs;
 }
 
-// Like closedChainBranch, but each chain holds two tool turns, so batchingMode
-// "turn" gives it two per-batch summaries: the minimum the range fuser accepts.
+// Like closedChainBranch, but each chain holds two tool turns and the first is
+// already summarized, as after a mid-task flush. The next flush gives every chain
+// its second per-batch summary: the minimum the range fuser accepts.
 function twoTurnChainBranch(count: number): any[] {
   const msgs: any[] = [];
   let t = Date.now();
@@ -138,10 +135,20 @@ function twoTurnChainBranch(count: number): any[] {
       msgs.push({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id, name: "read", arguments: {} }], timestamp: (t += 1000) } });
       msgs.push({
         type: "message",
-        message: { role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: "x".repeat(400) }], timestamp: (t += 1000) },
+        message: { role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: id.repeat(100) }], timestamp: (t += 1000) },
       });
     }
     msgs.push({ type: "message", message: { role: "assistant", content: [{ type: "text", text: `done ${i}` }], timestamp: (t += 1000) } });
+  }
+  const indexer = new ToolCallIndexer();
+  for (let i = 0; i < count; i++) {
+    const [call, result] = msgs.slice(i * 6 + 1, i * 6 + 3).map((entry) => entry.message);
+    const batch = captureBatch(call, [result], i, result.timestamp);
+    indexer.addBatch(batch, (customType, data) => msgs.push({ type: "custom", customType, data }));
+    msgs.push({
+      type: "custom_message", customType: "context-prune-summary", content: `first half of task ${i}`, display: false,
+      details: { toolCallRefs: indexer.allocateSummaryRefs(batch) }, timestamp: new Date(t).toISOString(),
+    });
   }
   return msgs;
 }
@@ -237,42 +244,40 @@ function bootExtension(
     frontierGapThresholdTokens?: number | null;
     showPruneStatusLine?: boolean;
     enabled?: boolean;
-    pruneOn?: "agent-message" | "on-demand";
-    batchingMode?: "turn" | "agent-message";
     /** Whole settings.json content, replacing the block built from the options above. */
     settings?: Record<string, unknown>;
   } = {},
 ) {
   const agentDir = mkdtempSync(join(tmpdir(), "pi-condense-rearm-"));
   process.env.PI_CODING_AGENT_DIR = agentDir;
-  const contextPruneSettings: any = {
+  restoreDefaults();
+  restoreDefaults = overrideInternalDefaults({
+    minBatchChars: 1,
+    chainCompression: {
+      rollingWindow: options.rollingWindow ?? 3,
+      ...(!options.chainCompressionEnabled
+        ? { minBatchChains: Infinity }
+        : options.minBatchChains === null ? {} : { minBatchChains: options.minBatchChains ?? 1 }),
+    },
+  });
+  const condense: any = {
     enabled: options.enabled ?? true,
-    pruneOn: options.pruneOn ?? "agent-message",
-    batchingMode: options.batchingMode ?? "agent-message",
     autoBudgetThreshold: options.autoBudgetThreshold === undefined ? 0.5 : options.autoBudgetThreshold,
     summarizerModel: "default",
-    minBatchChars: 1,
     showPruneStatusLine: options.showPruneStatusLine ?? true,
     protectedTools: options.protectedTools ?? [],
-    chainCompression: {
-      enabled: options.chainCompressionEnabled ?? false,
-      rollingWindow: options.rollingWindow ?? 3,
-      ...(options.minBatchChains === null ? {} : { minBatchChains: options.minBatchChains ?? 1 }),
-      stripFinalAssistantThinking: true,
-      fuseRangeSummary: true,
-    },
   };
   // Omitted unless the test explicitly passes them, so the "default-null
   // inert" scenario can assert behavior with no key present at all (not an
   // explicit null), matching config.ts's own default.
-  if (options.protectedPaths !== undefined) contextPruneSettings.protectedPaths = options.protectedPaths;
-  if (options.budgetTurnDelta !== undefined) contextPruneSettings.budgetTurnDelta = options.budgetTurnDelta;
+  if (options.protectedPaths !== undefined) condense.protectedPaths = options.protectedPaths;
+  if (options.budgetTurnDelta !== undefined) condense.budgetTurnDelta = options.budgetTurnDelta;
   if (options.frontierGapThresholdTokens !== undefined) {
-    contextPruneSettings.frontierGapThresholdTokens = options.frontierGapThresholdTokens;
+    condense.frontierGapThresholdTokens = options.frontierGapThresholdTokens;
   }
   writeFileSync(
     join(agentDir, "settings.json"),
-    JSON.stringify(options.settings ?? { contextPrune: contextPruneSettings }),
+    JSON.stringify(options.settings ?? { condense }),
   );
 
   const sessionDir = mkdtempSync(join(tmpdir(), "pi-condense-rearm-session-"));
@@ -765,7 +770,7 @@ it("/pruner on rearms the gate so work recovered from a disabled stretch flushes
     //
     // The compressor only attempts a write when a chain is actually eligible:
     // closed (has a final text-only assistant turn) AND older than the
-    // rolling window (bootExtension hardcodes chainCompression.rollingWindow
+    // rolling window (bootExtension defaults chainCompression.rollingWindow
     // to 3 — see the settings fixture above). A single closed chain never
     // clears that window, so the fixture below builds four independent
     // closed chains (separate user turns, so each becomes its own captured
@@ -1489,7 +1494,7 @@ describe("supersede floor cadence (spec 2026-09-07)", () => {
     const branch: any[] = [];
     const { handlers, ctx, appended } = await boot({ protectedPaths: [PROTECTED_GLOB], branch });
 
-    // minBatchChars is hardcoded to 1 in this harness's settings fixture, so an
+    // minBatchChars is overridden to 1 in this harness, so an
     // empty result (0 raw chars) is the only way to land below it and take the
     // trivial path instead of an actual LLM call.
     branch.push(...bashCall("bash1", 10, ""));
@@ -2238,7 +2243,6 @@ describe("final flush after the run settles (#37)", () => {
     const { handlers, ctx, appended } = await boot({
       branch: twoTurnChainBranch(4),
       chainCompressionEnabled: true,
-      batchingMode: "turn",
       ...quiet,
     });
     await handlers.get("session_start")!({}, ctx);
@@ -2368,51 +2372,6 @@ describe("final flush after the run settles (#37)", () => {
       expect(appended.slice(writtenBefore)).toEqual([]);
     });
 
-    it("/pruner now aborts without touching the stale UI and stops its progress timer", async () => {
-      const { handlers, commands, ctx, appended, widgets, notifications } = await finishedRun();
-      const { release, seen } = heldSummarizer();
-      const writtenBefore = appended.length;
-      const timersBefore = jest.getTimerCount();
-      const requestRender = jest.fn();
-      const setWidget = ctx.ui.setWidget;
-      ctx.ui.setWidget = (id: string, content: unknown) => {
-        setWidget(id, content);
-        if (typeof content === "function") content({ requestRender }, undefined);
-      };
-      const setStatus = jest.fn();
-      ctx.ui.setStatus = setStatus;
-
-      const command = commands.get("pruner")!("now", ctx);
-      const outcome = command.then(() => "resolved", (error) => error);
-      try {
-        await drainMicrotasks();
-        expect(seen.signal).toBeDefined();
-        const rendersBefore = requestRender.mock.calls.length;
-        jest.advanceTimersByTime(1000);
-        expect(requestRender.mock.calls.length).toBeGreaterThan(rendersBefore);
-        const uiCallsBefore = [widgets.length, notifications.length, setStatus.mock.calls.length];
-        const rendersAtShutdown = requestRender.mock.calls.length;
-
-        const down = handlers.get("session_shutdown")!(shutdown, ctx);
-        invalidate(ctx);
-        await down;
-
-        expect(seen.signal?.aborted).toBe(true);
-        expect(await isSettled(outcome)).toBe(true);
-        expect(await outcome).toBe("resolved");
-        expect(jest.getTimerCount()).toBe(timersBefore);
-        jest.advanceTimersByTime(1000);
-        expect(requestRender.mock.calls.length).toBe(rendersAtShutdown);
-        expect([widgets.length, notifications.length, setStatus.mock.calls.length]).toEqual(uiCallsBefore);
-        expect(appended.slice(writtenBefore)).toEqual([]);
-      } finally {
-        release();
-        await drainMicrotasks();
-      }
-
-      expect(appended.slice(writtenBefore)).toEqual([]);
-    });
-
     it("a budget flush in flight is aborted, releases the turn, and writes nothing", async () => {
       const { handlers, ctx, appended, branch } = await finishedRun({ autoBudgetThreshold: 0.5 });
       const { release, seen } = heldSummarizer();
@@ -2438,69 +2397,12 @@ describe("final flush after the run settles (#37)", () => {
     });
   });
 
-  it("/pruner compact waits for a flush in flight instead of compressing the same chain twice", async () => {
-    const { handlers, commands, ctx, appended } = await boot({
-      branch: twoTurnChainBranch(4),
-      chainCompressionEnabled: true,
-      batchingMode: "turn",
-      ...quiet,
-    });
-    await handlers.get("session_start")!({}, ctx);
-    let fuseCalls = 0;
-    let release!: () => void;
-    const released = new Promise<void>((resolve) => { release = resolve; });
-    streamImpl = (_model, input) => {
-      summarizerCalls++;
-      if (!JSON.stringify(input).includes("<sub-task-summaries>")) return okStream();
-      fuseCalls++;
-      return {
-        async *[Symbol.asyncIterator]() {},
-        async result() {
-          await released;
-          return { stopReason: "stop", content: [{ type: "text", text: "FUSED" }], usage: USAGE };
-        },
-      };
-    };
-
-    await handlers.get("agent_settled")!(settled, ctx);
-    jest.advanceTimersByTime(SETTLED_FLUSH_DELAY_MS);
-    for (let i = 0; i < 1000 && fuseCalls === 0; i++) await Promise.resolve();
-    expect(fuseCalls).toBe(1);
-
-    const compacted = commands.get("pruner")!("compact", ctx);
-    await drainMicrotasks();
-    expect(fuseCalls).toBe(1);
-
-    release();
-    await compacted;
-
-    const chainStarts = appended.filter((e) => e.type === "context-prune-chain").map((e) => (e.data as { startUserTimestamp: number }).startUserTimestamp);
-    expect(chainStarts.length).toBeGreaterThan(1);
-    expect(new Set(chainStarts).size).toBe(chainStarts.length);
-  });
-
-  it("/pruner compact during the delay drops the armed flush and the next prompt runs it", async () => {
+  it("/pruner off during the delay drops the armed flush", async () => {
     const { handlers, commands, ctx, appended } = await finishedRun();
     const callsBefore = summarizerCalls;
 
     await handlers.get("agent_settled")!(settled, ctx);
-    await commands.get("pruner")!("compact", ctx);
-    jest.advanceTimersByTime(SETTLED_FLUSH_DELAY_MS);
-    await drainMicrotasks();
-
-    expect(summarizerCalls).toBe(callsBefore);
-    expect(flushMetrics(appended)).toEqual([]);
-
-    await handlers.get("before_agent_start")!({ prompt: "next" }, ctx);
-    expect(flushMetrics(appended).map((m) => [m.trigger, m.outcome])).toEqual([["next-prompt", "summarized"]]);
-  });
-
-  it.each(["off", "prune-on on-demand"])("/pruner %s during the delay drops the armed flush", async (command) => {
-    const { handlers, commands, ctx, appended } = await finishedRun();
-    const callsBefore = summarizerCalls;
-
-    await handlers.get("agent_settled")!(settled, ctx);
-    await commands.get("pruner")!(command, ctx);
+    await commands.get("pruner")!("off", ctx);
     jest.advanceTimersByTime(SETTLED_FLUSH_DELAY_MS);
     await drainMicrotasks();
 
@@ -2525,20 +2427,6 @@ describe("final flush after the run settles (#37)", () => {
     expect(summarizerCalls).toBe(callsBefore + 1);
   });
 
-  it("the turn_end budget flush still runs in on-demand mode", async () => {
-    const { handlers, ctx, appended } = await boot({ pruneOn: "on-demand" });
-    await handlers.get("session_start")!({}, ctx);
-    const callsBefore = summarizerCalls;
-
-    await handlers.get("turn_end")!(
-      { toolResults: [], message: { role: "assistant", content: [{ type: "text", text: "hi" }] }, turnIndex: 2 },
-      ctx,
-    );
-
-    expect(summarizerCalls).toBe(callsBefore + 1);
-    expect(flushMetrics(appended).map((m) => [m.trigger, m.outcome])).toEqual([["rearmed", "summarized"]]);
-  });
-
   it("arms no final flush when ctx.hasUI is false", async () => {
     const { handlers, ctx, appended } = await finishedRun();
     ctx.hasUI = false;
@@ -2547,18 +2435,6 @@ describe("final flush after the run settles (#37)", () => {
     await handlers.get("agent_settled")!(settled, ctx);
     jest.advanceTimersByTime(SETTLED_FLUSH_DELAY_MS);
     await drainMicrotasks();
-
-    expect(summarizerCalls).toBe(callsBefore);
-    expect(flushMetrics(appended)).toEqual([]);
-  });
-
-  it("arms no final flush and flushes at no prompt in on-demand mode", async () => {
-    const { handlers, ctx, appended } = await finishedRun({ pruneOn: "on-demand" });
-    const callsBefore = summarizerCalls;
-
-    await handlers.get("agent_settled")!(settled, ctx);
-    jest.advanceTimersByTime(SETTLED_FLUSH_DELAY_MS);
-    await handlers.get("before_agent_start")!({ prompt: "next" }, ctx);
 
     expect(summarizerCalls).toBe(callsBefore);
     expect(flushMetrics(appended)).toEqual([]);
@@ -2763,6 +2639,18 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
     return { entries: [user, assistant, result, closing], assistant, result, startTs, id };
   }
 
+  async function runClosedChain(handlers: Map<string, any>, ctx: any, branch: any[], chain: ReturnType<typeof makeClosedChain>) {
+    branch.push(...chain.entries);
+    await handlers.get("turn_end")!(
+      { message: chain.assistant.message, toolResults: [chain.result.message], turnIndex: 0 },
+      ctx,
+    );
+  }
+
+  async function flushAtPrompt(handlers: Map<string, any>, ctx: any) {
+    await handlers.get("before_agent_start")!({ prompt: "next" }, ctx);
+  }
+
   async function renderContext(branch: any[], handlers: Map<string, any>, ctx: any): Promise<any[]> {
     const rawMessages = branch.filter((e) => e.type === "message").map((e) => e.message);
     const res = await handlers.get("context")!({ messages: rawMessages }, ctx);
@@ -2789,7 +2677,7 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
     });
   }
 
-  it.each(["auto-budget", "delta", "frontier-gap", "settled", "manual-now"] as const)(
+  it.each(["auto-budget", "delta", "frontier-gap", "settled"] as const)(
     "%s flush shortens recent tool results while 4-7 chains wait and compresses 5 older chains at 8",
     async (trigger) => {
       if (trigger === "settled") jest.useFakeTimers();
@@ -2807,7 +2695,6 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
         autoBudgetThreshold: trigger === "auto-budget" ? 0.5 : null,
         budgetTurnDelta: trigger === "delta" ? 0.1 : null,
         frontierGapThresholdTokens: trigger === "frontier-gap" ? 50 : null,
-        pruneOn: trigger === "manual-now" ? "on-demand" : "agent-message",
       };
 
       const { handlers, commands, ctx, appended } = await boot(opts);
@@ -2830,10 +2717,6 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
       const triggerFlushForChain = async (chainIndex: number) => {
         const chain = makeClosedChain(chainIndex, baseTs + chainIndex * 3000);
         branch.push(...chain.entries);
-        if (trigger === "manual-now") {
-          await commands.get("pruner")!("now", ctx);
-          return chain;
-        }
         if (trigger === "settled") {
           await handlers.get("turn_end")!(
             { message: chain.assistant.message, toolResults: [chain.result.message], turnIndex: chainIndex },
@@ -2874,23 +2757,6 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
       ]);
     },
   );
-
-  it("/pruner compact bypasses minBatchChains immediately", async () => {
-    const branch = closedChainBranch(4);
-    const { handlers, commands, ctx, appended } = await boot({
-      chainCompressionEnabled: true,
-      minBatchChains: null,
-      branch,
-      autoBudgetThreshold: null,
-      budgetTurnDelta: null,
-    });
-    await handlers.get("session_start")!({}, ctx);
-    await commands.get("pruner")!("now", ctx);
-    expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(0);
-
-    await commands.get("pruner")!("compact", ctx);
-    expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(4);
-  });
 
   it("preserves superseded protected-read two-floor behavior while eligible chains wait", async () => {
     const branch: any[] = [];
@@ -3079,7 +2945,7 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
       budgetTurnDelta: null,
     });
     await handlers.get("session_start")!({}, ctx);
-    await commands.get("pruner")!("now", ctx);
+    await flushAtPrompt(handlers, ctx);
 
     // Beyond rollingWindow=3 are chains 0..4 (5 chains), but chain 4 is in recovery grace (age=3 <= 3),
     // leaving only 4 eligible chains (< 5) -> warm compression defers.
@@ -3093,8 +2959,8 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
 
     // Adding a 9th closed chain pushes chain 4's age to 9 - 5 = 4 > 3 (grace expired),
     // so chains 0..5 (6 chains) compress together in one flush.
-    branch.push(...makeClosedChain(8, baseTs + 8 * 3000, { toolName: "bash" }).entries);
-    await commands.get("pruner")!("now", ctx);
+    await runClosedChain(handlers, ctx, branch, makeClosedChain(8, baseTs + 8 * 3000, { toolName: "bash" }));
+    await flushAtPrompt(handlers, ctx);
     expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(6);
   });
 
@@ -3111,11 +2977,15 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
           throw new Error("disk full after fifth chain");
         }
         push(type, data);
+      },
+      sessionAppendCustomEntry: (push) => (type, data) => {
+        push(type, data);
         if (type === "context-prune-chain") chainsWritten++;
+        return "id";
       },
     });
     await handlers.get("session_start")!({}, ctx);
-    await commands.get("pruner")!("now", ctx);
+    await flushAtPrompt(handlers, ctx);
     expect(chainsWritten).toBe(5);
     expect(failedStatsAppend).toBe(true);
     await commands.get("pruner")!("stats", ctx);
@@ -3163,7 +3033,7 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
       branch,
       autoBudgetThreshold: null,
       budgetTurnDelta: null,
-      piAppendEntry: (push) => (type, data) => {
+      sessionAppendCustomEntry: (push) => (type, data) => {
         if (type === "context-prune-chain") {
           chainWrites++;
           if (failSecondChain && chainWrites === 2) {
@@ -3171,6 +3041,7 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
           }
         }
         push(type, data);
+        return "id";
       },
     });
 
@@ -3203,7 +3074,7 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
       { type: "message", message: { role: "assistant", content: [{ type: "text", text: "done 7" }], timestamp: t7 + 1000 } },
     );
 
-    await commands.get("pruner")!("now", ctx);
+    await flushAtPrompt(handlers, ctx);
 
     // First chain stands without rollback; second threw.
     const chainsAfterFailure = appended.filter((e) => e.type === "context-prune-chain");
@@ -3222,8 +3093,8 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
 
     // Subsequent flush with error cleared does not rewrite chain 0; 4 remaining waiting chains stay below minBatchChains=5.
     failSecondChain = false;
-    branch.push(...makeClosedChain(8, baseTs + 8 * 3000, { toolName: "bash" }).entries);
-    await commands.get("pruner")!("now", ctx);
+    await runClosedChain(handlers, ctx, branch, makeClosedChain(8, baseTs + 8 * 3000, { toolName: "bash" }));
+    await flushAtPrompt(handlers, ctx);
     const chainsAfterRecovery = appended.filter((e) => e.type === "context-prune-chain");
     // Chains 1..5 (5 new chains) compress without duplicating chain 0 -> total 6 unique chains.
     expect(chainsAfterRecovery).toHaveLength(6);
@@ -3239,8 +3110,7 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
       const { handlers, ctx, appended } = await boot({
         chainCompressionEnabled: true,
         minBatchChains: null,
-        batchingMode: "turn",
-        autoBudgetThreshold: null,
+          autoBudgetThreshold: null,
         budgetTurnDelta: null,
         branch,
       });
@@ -3299,8 +3169,7 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
       const { handlers, commands, ctx, appended } = await boot({
         chainCompressionEnabled: true,
         minBatchChains: null,
-        batchingMode: "turn",
-        autoBudgetThreshold: null,
+          autoBudgetThreshold: null,
         budgetTurnDelta: null,
         branch,
       });
@@ -3355,9 +3224,13 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
       restored.reconstructFromSession(ctx);
       expect(restored.getStats().chainsCompressed).toBe(1);
 
-      // On the next manual flush with no new chain added, only 4 waiting chains remain (< 5) -> still gated!
+      // The next flush covers an open chain, so only 4 closed chains wait (< 5) -> still gated!
       streamImpl = () => okStream();
-      await commands.get("pruner")!("now", ctx);
+      const [user] = pendingBatchEntries("tc-open", "", Date.now());
+      branch.push(user);
+      await fireTurn(handlers, ctx, branch, "tc-open", "o".repeat(400), 0);
+      await flushAtPrompt(handlers, ctx);
+      expect(appended.filter((e) => e.type === "context-prune-flush-metrics")).toHaveLength(2);
       expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(1);
     }
   });

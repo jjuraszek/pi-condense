@@ -2,8 +2,8 @@ import { readFile, writeFile, mkdir, rename } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { join, dirname } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import type { ContextPruneConfig, PruneOn, SummarizerThinking } from "./types.js";
-import { DEFAULT_CONFIG, PRUNE_ON_MODES, SUMMARIZER_THINKING_LEVELS } from "./types.js";
+import type { ContextPruneConfig, SummarizerThinking } from "./types.js";
+import { DEFAULT_CONFIG, SUMMARIZER_THINKING_LEVELS } from "./types.js";
 
 /**
  * Settings location: the active pi agent's main `settings.json` under the
@@ -30,114 +30,49 @@ export const SETTINGS_KEY = "condense" as const;
 /** Deprecated key, read only when {@link SETTINGS_KEY} is absent and never written. */
 export const LEGACY_SETTINGS_KEY = "contextPrune" as const;
 
+/** The only keys read from or written to the settings block. */
 const VALID_CONFIG_KEYS: ReadonlySet<string> = new Set(Object.keys(DEFAULT_CONFIG));
-
-export function toPruneOn(value: unknown): PruneOn | undefined {
-  return PRUNE_ON_MODES.find((mode) => mode.value === value)?.value;
-}
 
 function isSummarizerThinking(value: unknown): value is SummarizerThinking {
   return typeof value === "string" && SUMMARIZER_THINKING_LEVELS.some((level) => level.value === value);
 }
 
-function normalize(existing: Partial<ContextPruneConfig>): ContextPruneConfig {
-  const merged = { ...DEFAULT_CONFIG, ...existing };
-  const chainCompression = { ...DEFAULT_CONFIG.chainCompression, ...existing.chainCompression };
+function stringList(value: unknown, fallback: string[]): string[] {
+  return [...(Array.isArray(value) && value.every((item) => typeof item === "string") ? value : fallback)];
+}
+
+function isFraction(value: unknown): value is number {
+  return typeof value === "number" && value > 0 && value <= 1;
+}
+
+/**
+ * Builds the config key by key, so a key outside {@link ContextPruneConfig}
+ * can neither reach the runtime nor be saved back. Arrays are copies.
+ */
+function normalize(raw: Record<string, unknown>): ContextPruneConfig {
+  const gap = raw.frontierGapThresholdTokens;
+  const maxImages = raw.maxImagesPerRequest;
   return {
-    ...merged,
-    enabled: typeof merged.enabled === "boolean" ? merged.enabled : DEFAULT_CONFIG.enabled,
+    enabled: typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_CONFIG.enabled,
     showPruneStatusLine:
-      typeof merged.showPruneStatusLine === "boolean"
-        ? merged.showPruneStatusLine
-        : DEFAULT_CONFIG.showPruneStatusLine,
-    pruneOn: toPruneOn(merged.pruneOn) ?? DEFAULT_CONFIG.pruneOn,
-    chainCompression: {
-      ...chainCompression,
-      minBatchChains:
-        typeof chainCompression.minBatchChains === "number" &&
-        Number.isInteger(chainCompression.minBatchChains) &&
-        chainCompression.minBatchChains >= 1
-          ? chainCompression.minBatchChains
-          : DEFAULT_CONFIG.chainCompression.minBatchChains,
-      idleCleanupMinutes:
-        typeof chainCompression.idleCleanupMinutes === "number" &&
-        Number.isFinite(chainCompression.idleCleanupMinutes) &&
-        chainCompression.idleCleanupMinutes > 0
-          ? chainCompression.idleCleanupMinutes
-          : DEFAULT_CONFIG.chainCompression.idleCleanupMinutes,
-    },
-    summarizerThinking: isSummarizerThinking(merged.summarizerThinking)
-      ? merged.summarizerThinking
+      typeof raw.showPruneStatusLine === "boolean" ? raw.showPruneStatusLine : DEFAULT_CONFIG.showPruneStatusLine,
+    summarizerModel: typeof raw.summarizerModel === "string" ? raw.summarizerModel : DEFAULT_CONFIG.summarizerModel,
+    summarizerThinking: isSummarizerThinking(raw.summarizerThinking)
+      ? raw.summarizerThinking
       : DEFAULT_CONFIG.summarizerThinking,
-    quietOversizedSkips:
-      typeof merged.quietOversizedSkips === "boolean"
-        ? merged.quietOversizedSkips
-        : DEFAULT_CONFIG.quietOversizedSkips,
-    minBatchChars:
-      typeof merged.minBatchChars === "number" &&
-      Number.isFinite(merged.minBatchChars) &&
-      merged.minBatchChars >= 0
-        ? Math.floor(merged.minBatchChars)
-        : DEFAULT_CONFIG.minBatchChars,
-    summarizerIdleTimeoutMs:
-      typeof merged.summarizerIdleTimeoutMs === "number" &&
-      Number.isFinite(merged.summarizerIdleTimeoutMs) &&
-      merged.summarizerIdleTimeoutMs >= 0
-        ? Math.floor(merged.summarizerIdleTimeoutMs)
-        : DEFAULT_CONFIG.summarizerIdleTimeoutMs,
-    summarizerMaxTimeoutMs:
-      typeof merged.summarizerMaxTimeoutMs === "number" &&
-      Number.isFinite(merged.summarizerMaxTimeoutMs) &&
-      merged.summarizerMaxTimeoutMs >= 0
-        ? Math.floor(merged.summarizerMaxTimeoutMs)
-        : DEFAULT_CONFIG.summarizerMaxTimeoutMs,
-    recoveryGraceTurns:
-      typeof merged.recoveryGraceTurns === "number" &&
-      Number.isFinite(merged.recoveryGraceTurns) &&
-      merged.recoveryGraceTurns >= 0
-        ? Math.floor(merged.recoveryGraceTurns)
-        : DEFAULT_CONFIG.recoveryGraceTurns,
-    dedupByContentHash:
-      typeof merged.dedupByContentHash === "boolean"
-        ? merged.dedupByContentHash
-        : DEFAULT_CONFIG.dedupByContentHash,
-    autoBudgetThreshold:
-      typeof merged.autoBudgetThreshold === "number" &&
-      Number.isFinite(merged.autoBudgetThreshold) &&
-      merged.autoBudgetThreshold > 0 &&
-      merged.autoBudgetThreshold <= 1
-        ? merged.autoBudgetThreshold
-        : DEFAULT_CONFIG.autoBudgetThreshold,
-    spillThreshold:
-      typeof merged.spillThreshold === "number" &&
-      Number.isFinite(merged.spillThreshold) &&
-      merged.spillThreshold > 0
-        ? Math.floor(merged.spillThreshold)
-        : DEFAULT_CONFIG.spillThreshold,
-    spillPreviewBytes:
-      typeof merged.spillPreviewBytes === "number" &&
-      Number.isFinite(merged.spillPreviewBytes) &&
-      merged.spillPreviewBytes >= 0
-        ? Math.floor(merged.spillPreviewBytes)
-        : DEFAULT_CONFIG.spillPreviewBytes,
-    budgetTurnDelta:
-      typeof merged.budgetTurnDelta === "number" &&
-      Number.isFinite(merged.budgetTurnDelta) &&
-      merged.budgetTurnDelta > 0 &&
-      merged.budgetTurnDelta <= 1
-        ? merged.budgetTurnDelta
-        : DEFAULT_CONFIG.budgetTurnDelta,
+    protectedTools: stringList(raw.protectedTools, DEFAULT_CONFIG.protectedTools),
+    protectedPaths: stringList(raw.protectedPaths, DEFAULT_CONFIG.protectedPaths),
+    autoBudgetThreshold: isFraction(raw.autoBudgetThreshold)
+      ? raw.autoBudgetThreshold
+      : DEFAULT_CONFIG.autoBudgetThreshold,
+    budgetTurnDelta: isFraction(raw.budgetTurnDelta) ? raw.budgetTurnDelta : DEFAULT_CONFIG.budgetTurnDelta,
     frontierGapThresholdTokens:
-      typeof merged.frontierGapThresholdTokens === "number" &&
-      Number.isFinite(merged.frontierGapThresholdTokens) &&
-      merged.frontierGapThresholdTokens > 0
-        ? Math.floor(merged.frontierGapThresholdTokens)
+      typeof gap === "number" && Number.isFinite(gap) && gap > 0
+        ? Math.floor(gap)
         : DEFAULT_CONFIG.frontierGapThresholdTokens,
     maxImagesPerRequest:
-      typeof merged.maxImagesPerRequest === "number" &&
-      Number.isFinite(merged.maxImagesPerRequest) &&
-      merged.maxImagesPerRequest >= 1
-        ? Math.floor(merged.maxImagesPerRequest)
+      typeof maxImages === "number" && Number.isFinite(maxImages) && maxImages >= 1
+        ? Math.floor(maxImages)
         : DEFAULT_CONFIG.maxImagesPerRequest,
   };
 }
@@ -187,6 +122,7 @@ export interface LoadedConfig {
   config: ContextPruneConfig;
   /** Key the settings came from; null when neither is present. */
   readNamespace: typeof SETTINGS_KEY | typeof LEGACY_SETTINGS_KEY | null;
+  /** Sorted keys found in that block that are not settings. */
   unknownKeys: string[];
 }
 
@@ -209,7 +145,7 @@ export async function loadConfigWithNotices(): Promise<LoadedConfig> {
   const block = readNamespace === null ? undefined : settings[readNamespace];
   const raw = isJsonObject(block) ? block : {};
   return {
-    config: normalize(raw as Partial<ContextPruneConfig>),
+    config: normalize(raw),
     readNamespace,
     unknownKeys: Object.keys(raw).filter((key) => !VALID_CONFIG_KEYS.has(key)).sort(),
   };
@@ -220,7 +156,7 @@ export async function loadConfig(): Promise<ContextPruneConfig> {
 }
 
 /**
- * Writes the full config back to `<agent-dir>/settings.json` under
+ * Writes the settings back to `<agent-dir>/settings.json` under
  * {@link SETTINGS_KEY}, preserving every other top-level key in the file.
  * Tmp-file + atomic rename, so a concurrent reader never observes a partial
  * file. A file that cannot be read as a JSON object is never replaced: the
@@ -230,7 +166,7 @@ export async function loadConfig(): Promise<ContextPruneConfig> {
 export async function saveConfig(config: ContextPruneConfig, read: typeof readFile = readFile): Promise<void> {
   const path = settingsPath();
   const current = (await readJsonObject(path, read)) ?? {};
-  const next = { ...current, [SETTINGS_KEY]: config };
+  const next = { ...current, [SETTINGS_KEY]: normalize({ ...config }) };
   await mkdir(dirname(path), { recursive: true });
   const tmpPath = `${path}.${randomBytes(8).toString("hex")}.tmp`;
   await writeFile(tmpPath, `${JSON.stringify(next, null, 2)}\n`);

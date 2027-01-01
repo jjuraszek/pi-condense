@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { runSummarization } from "../../src/summarizer.js";
 import { ToolCallIndexer } from "../../src/indexer.js";
 import { substituteInlineRefs, formatSummaryToolCallRefs } from "../../src/summary-refs.js";
-import type { CapturedBatch } from "../../src/types.js";
+import { INTERNAL_DEFAULTS, type CapturedBatch, type SummarizeBatchOptions } from "../../src/types.js";
 import { observe, type CallRecord } from "../observer.js";
 import { SUMMARIZER_MODELS, JUDGE_MODEL, PIPELINE_SETTINGS, RETRY_POLICY } from "../config.js";
 import { loadCandidate, productionArm, type ReplayArm } from "./candidate.js";
@@ -64,7 +64,7 @@ export function planReplay(sessions: { stem: string; session: ReplaySession }[],
       const positions = session.batchPositions[batchIndex].results;
       if (batch.toolCalls.length && batch.toolCalls.every((c, i) => !!c.spillPath || positions[i]?.spilled)) { skippedSpilled++; continue; }
       const rawChars = batch.toolCalls.reduce((n, c, i) => n + (c.spillPath || positions[i]?.spilled ? 0 : c.resultText.length), 0);
-      if (PIPELINE_SETTINGS.minBatchChars > 0 && rawChars < PIPELINE_SETTINGS.minBatchChars && batch.toolCalls.length > 0) { skippedTrivial++; continue; }
+      if (rawChars < INTERNAL_DEFAULTS.minBatchChars && batch.toolCalls.length > 0) { skippedTrivial++; continue; }
       eligible++;
       if (selected.length < limit) selected.push({ stem, session, batch, batchIndex, rawChars });
     }
@@ -94,7 +94,7 @@ export function judgeEvidence(batch: CapturedBatch): string {
   ].join("\n---\n");
 }
 
-export async function executeReplay(plan: ReplayPlan, original: Runtime, replayArms: { current: ReplayArm; candidate: ReplayArm }, sleep: Sleep = sleepDefault): Promise<ReplayResult> {
+export async function executeReplay(plan: ReplayPlan, original: Runtime, replayArms: { current: ReplayArm; candidate: ReplayArm }, sleep: Sleep = sleepDefault, timeouts?: SummarizeBatchOptions["timeouts"]): Promise<ReplayResult> {
   const prepared = plan.selected.map(selected => {
     const { session, stem, batchIndex } = selected;
     // Persisted spill metadata is authoritative, even for hand-built envelopes.
@@ -141,7 +141,7 @@ export async function executeReplay(plan: ReplayPlan, original: Runtime, replayA
           const started = performance.now(), notifications: string[] = [];
           let result = null;
           try {
-            result = await runSummarization(`${replayArms[arm].systemPrompt}\n\n<tool-call-batch>\n${inputs[arm]}\n</tool-call-batch>`, { ...PIPELINE_SETTINGS, summarizerModel: name, summarizerThinking: plan.thinking, protectedTools: [...PIPELINE_SETTINGS.protectedTools], protectedPaths: [...PIPELINE_SETTINGS.protectedPaths] }, { model: models.get(name), modelRegistry: attemptRegistry, ui: { notify: (message: string) => notifications.push(message) } } as any, { signal: new AbortController().signal });
+            result = await runSummarization(`${replayArms[arm].systemPrompt}\n\n<tool-call-batch>\n${inputs[arm]}\n</tool-call-batch>`, { ...PIPELINE_SETTINGS, summarizerModel: name, summarizerThinking: plan.thinking, protectedTools: [...PIPELINE_SETTINGS.protectedTools], protectedPaths: [...PIPELINE_SETTINGS.protectedPaths] }, { model: models.get(name), modelRegistry: attemptRegistry, ui: { notify: (message: string) => notifications.push(message) } } as any, { signal: new AbortController().signal, timeouts });
           } catch {
             // Observer metadata, not the thrown message, owns provider attribution.
           }

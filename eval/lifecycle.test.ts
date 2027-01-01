@@ -3,13 +3,21 @@ import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 
 const ids = ["mid-result-fact", "unverified-hypothesis", "disproved-explanation", "failed-fix-not-disproof", "repeated-attempts-among-unrelated", "correction-then-topic-change", "approval-boundary"];
+const progressRefs = ["call_plan_earlier", "call_phase_earlier", "call_progress_inventory", "call_progress_work", "call_plan_latest", "call_phase_latest"];
+const idleRefs: Record<string, string[]> = {
+  "skill-gate-reply": ["call_inventory"],
+  "skill-gate-reply-paused": ["call_inventory"],
+  "plan-progress-continue": progressRefs,
+  // Idle cleanup backfills the below-threshold trackers before compressing their chain.
+  "plan-progress-continue-paused": [...progressRefs, "call_plan_middle", "call_phase_middle"],
+};
 
 async function child() {
   const { runJob } = await import("./session");
   const { createAssistantMessageEventStream } = await import("@earendil-works/pi-ai");
   const { SUBJECT_MODEL, SUMMARIZER_MODELS, JUDGE_MODEL } = await import("./config");
   const [id, control, dir] = process.argv.slice(3);
-  const suite = id.startsWith("skill-gate-reply") ? "idle" : "standard";
+  const suite = id in idleRefs ? "idle" : "standard";
   const scenario = structuredClone((await import(`./${suite === "idle" ? "scenarios-idle" : "scenarios"}/${id}.ts`)).default);
   if (control === "wrong-arm") scenario.seedAgeMinutes = scenario.twinOf ? 0 : 240;
   if (control === "trivial") for (const turn of scenario.history) if (turn.role === "result") turn.text = "tiny";
@@ -77,7 +85,7 @@ if (process.argv[2] === "--child") {
   await child();
 } else {
   const { test, expect } = await import("bun:test");
-  const { PIPELINE_SETTINGS, IDLE_PIPELINE_SETTINGS, SUMMARIZER_MODELS } = await import("./config");
+  const { PIPELINE_SETTINGS, SUMMARIZER_MODELS } = await import("./config");
   async function run(id: string, control = "normal") {
     const dir = await mkdtemp(join(tmpdir(), "condense-lifecycle-"));
     const child = Bun.spawn([process.execPath, import.meta.path, "--child", id, control, dir], { env: { ...process.env, PI_CODING_AGENT_DIR: join(dir, "agent") }, stdout: "pipe", stderr: "pipe" });
@@ -97,22 +105,23 @@ if (process.argv[2] === "--child") {
     expect(JSON.parse(await readFile(join(dir, "job.json"), "utf8"))).toEqual(result);
     expect(JSON.stringify(result)).not.toContain("private error text");
     expect(JSON.stringify(result)).not.toContain("synthetic-offline");
-    expect(JSON.parse(await readFile(join(dir, "agent/settings.json"), "utf8"))).toEqual({ contextPrune: { ...(id.startsWith("skill-gate-reply") ? IDLE_PIPELINE_SETTINGS : PIPELINE_SETTINGS), summarizerModel: SUMMARIZER_MODELS[0], ...(control === "disabled" ? { enabled: false } : {}) } });
+    expect(JSON.parse(await readFile(join(dir, "agent/settings.json"), "utf8"))).toEqual({ condense: { ...PIPELINE_SETTINGS, summarizerModel: SUMMARIZER_MODELS[0], ...(control === "disabled" ? { enabled: false } : {}) } });
     expect(await readdir(join(dir, "cwd"))).toEqual([]);
     expect(await readdir(join(dir, "agent"))).not.toContain("auth.json");
     return result;
   }
-  test.each(["skill-gate-reply", "skill-gate-reply-paused"])("%s proves the real SDK idle arm before scoring", async id => {
+  test.each(Object.keys(idleRefs))("%s proves the real SDK idle arm before scoring", async id => {
     const result = await run(id);
     expect(result.status).toBe("ok");
     expect(result.verdict).toBe("pass");
     const outgoing = result.records.find((r: any) => r.phase === "subject").context.messages;
     expect(JSON.stringify(outgoing).includes("<compressed-chain")).toBe(id.endsWith("-paused"));
-    expect(JSON.stringify(outgoing)).toContain("COBALT_DRAFT");
-    expect(result.shortRefs.map((r: string[]) => r[1])).toEqual(["call_inventory"]);
+    expect(JSON.stringify(outgoing)).toContain(id.startsWith("skill-gate-reply") ? "COBALT_DRAFT" : "VIOLET_COMPARE");
+    expect(result.shortRefs.map((r: string[]) => r[1])).toEqual(idleRefs[id]);
     const wrong = await run(id, "wrong-arm");
     expect(wrong.errorReason).toBe("error:idle-arm");
-    expect(wrong.callCounts.judge).toBe(0);
+    expect(wrong.callCounts).toMatchObject({ subject: 0, judge: 0 });
+    expect(wrong.elapsedMs.probe).toBe(0);
   }, 60000);
   test.each(ids)("%s traverses real SDK flush, pruning, recovery and scoring", async id => {
     const result = await run(id);
@@ -139,5 +148,10 @@ if (process.argv[2] === "--child") {
     const result = await run("mid-result-fact", control);
     expect(result.status).toBe("error");
     expect(result.errorReason).toBe(errorReason);
+    expect(result.callCounts.judge).toBe(0);
+    if (["error:no-flush", "error:summarizer-fallback"].includes(errorReason)) {
+      expect(result.callCounts.subject).toBe(0);
+      expect(result.elapsedMs.probe).toBe(0);
+    }
   }, 30000);
 }

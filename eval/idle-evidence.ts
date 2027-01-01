@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { corpusHash, IDLE_PIPELINE_SETTINGS, JUDGE_MODEL, RUNS_PER_CASE, settingsHash, stableHash, SUBJECT_MODEL, SUBJECT_THINKING_LEVEL, subjectPromptHash, SUMMARIZER_MODELS } from "./config";
+import { corpusHash, PIPELINE_SETTINGS, JUDGE_MODEL, RUNS_PER_CASE, settingsHash, stableHash, SUBJECT_MODEL, SUBJECT_THINKING_LEVEL, subjectPromptHash, SUMMARIZER_MODELS } from "./config";
 import { judgePromptHash } from "./judge";
 import { compareIdleTwins, readReport } from "./report";
 import { installedVersions } from "./run";
@@ -31,10 +31,10 @@ export async function checkIdleEvidence(path: string, pair: string, repo = repoD
   const expectedKey = {
     SUBJECT_MODEL, subjectPromptHash: subjectPromptHash(), SUBJECT_THINKING_LEVEL,
     summarizer: SUMMARIZER_MODELS[0], JUDGE_MODEL, judgePromptHash: judgePromptHash(),
-    settingsHash: settingsHash(IDLE_PIPELINE_SETTINGS), corpusHash: corpusHash(files), RUNS_PER_CASE,
+    settingsHash: settingsHash(), corpusHash: corpusHash(files), RUNS_PER_CASE,
   };
   if (stableHash(report.key) !== stableHash(expectedKey)) throw Error("Stale idle comparison key");
-  if (stableHash(report.settings) !== stableHash({ ...IDLE_PIPELINE_SETTINGS, summarizerModel: SUMMARIZER_MODELS[0] })) throw Error("Stale idle settings");
+  if (stableHash(report.settings) !== stableHash({ ...PIPELINE_SETTINGS, summarizerModel: SUMMARIZER_MODELS[0] })) throw Error("Stale idle settings");
   if (stableHash(report.versions) !== stableHash(io.versions())) throw Error("Stale idle SDK versions");
   // Check executed inputs, not ledger/docs or this offline reader. Unrelated new pairs can reuse an unchanged pair's result.
   const inputs = ["index.ts", "src", "package.json", "package-lock.json", "bun.lock", "bun.lockb",

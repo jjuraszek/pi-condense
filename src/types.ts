@@ -76,7 +76,7 @@ export const CUSTOM_TYPE_DEDUP_ALIAS = "context-prune-dedup-alias";
  *
  * One entry per closed chain that has been range-dropped from LLM context.
  * Rebuilt on `session_start` to repopulate the chain registry.
- * Written by `chain-compressor.compressEligible` at the tail of `flushPending` and via `/pruner compact`.
+ * Written by `chain-compressor.compressEligible` at the tail of `flushPending` and by idle cleanup.
  */
 export const CUSTOM_TYPE_CHAIN = "context-prune-chain";
 
@@ -124,28 +124,7 @@ export const SETTLED_FLUSH_DELAY_MS = 1500;
 /** Footer status widget ID */
 export const STATUS_WIDGET_ID = "context-prune";
 
-/**
- * Widget ID for the live /pruner now progress panel shown above the editor.
- */
-export const PROGRESS_WIDGET_ID = "context-prune-progress";
 // ── Config ─────────────────────────────────────────────────────────────────
-
-/**
- * When summarization (and context pruning) is triggered.
- * - "agent-message" : batches up turns and flushes once the run has settled after the agent's
- *                     final reply, SETTLED_FLUSH_DELAY_MS later and off the run's critical path;
- *                     a prompt submitted first waits for that flush instead (default).
- * - "on-demand"     : only when the user runs /pruner now
- */
-export type PruneOn = "on-demand" | "agent-message";
-
-/**
- * Granularity of pruning batches.
- * - "turn"          : one summary per assistant turn (default; current behavior)
- * - "agent-message" : one summary per full user → final-agent-message span
- *                     (merges all turns between two consecutive user messages)
- */
-export type BatchingMode = "turn" | "agent-message";
 
 /** Thinking/reasoning level requested for summarizer LLM calls. */
 export type SummarizerThinking = "default" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
@@ -159,105 +138,6 @@ export const SUMMARIZER_THINKING_LEVELS: { value: SummarizerThinking; label: str
   { value: "medium", label: "Medium" },
   { value: "high", label: "High" },
   { value: "xhigh", label: "XHigh" },
-];
-
-/** Cycling presets for the `purgeErrors.cooldownTurns` setting. */
-export const PURGE_COOLDOWN_PRESETS: { value: string; label: string }[] = [
-  { value: "1", label: "1" },
-  { value: "2", label: "2 (default)" },
-  { value: "3", label: "3" },
-  { value: "5", label: "5" },
-  { value: "10", label: "10" },
-];
-
-/** Cycling presets for the `purgeErrors.minArgChars` setting. */
-export const PURGE_MIN_ARG_PRESETS: { value: string; label: string }[] = [
-  { value: "100", label: "100" },
-  { value: "500", label: "500 (default)" },
-  { value: "1000", label: "1000" },
-  { value: "5000", label: "5000" },
-];
-
-/** Choices for the batching-mode setting (used by commands and settings overlay) */
-export const BATCHING_MODES: { value: BatchingMode; label: string }[] = [
-  { value: "turn", label: "Per turn" },
-  { value: "agent-message", label: "Per agent message" },
-];
-
-/**
- * Cycling preset values for the `chainCompression.rollingWindow` setting.
- * Stored as strings because SettingsList cycles string values; converted to
- * number when applied.
- */
-export const ROLLING_WINDOW_PRESETS: { value: string; label: string }[] = [
-  { value: "1", label: "1" },
-  { value: "2", label: "2" },
-  { value: "3", label: "3 (default)" },
-  { value: "5", label: "5" },
-  { value: "10", label: "10" },
-];
-
-/**
- * Cycling preset values for the `chainCompression.minBatchChains` setting.
- * Stored as strings because SettingsList cycles string values; converted to
- * number when applied.
- */
-export const MIN_BATCH_CHAINS_PRESETS: { value: string; label: string }[] = [
-  { value: "1", label: "1" },
-  { value: "3", label: "3" },
-  { value: "5", label: "5 (default)" },
-  { value: "10", label: "10" },
-  { value: "20", label: "20" },
-];
-
-/**
- * Cycling preset values for the `minBatchChars` setting in the SettingsList.
- * Stored as strings because SettingsList cycles string values; converted to
- * number when applied. `"0"` is the disabled sentinel.
- */
-export const MIN_BATCH_CHARS_PRESETS: { value: string; label: string }[] = [
-  { value: "0", label: "0 (disabled)" },
-  { value: "500", label: "500" },
-  { value: "1000", label: "1000" },
-  { value: "2000", label: "2000 (default)" },
-  { value: "5000", label: "5000" },
-];
-
-/**
- * Cycling presets for the `recoveryGraceTurns` setting in the SettingsList.
- * Stored as strings; converted to number when applied. "0" disables the grace
- * (recovery output stubs immediately, pre-feature behavior).
- */
-export const RECOVERY_GRACE_PRESETS: { value: string; label: string }[] = [
-  { value: "0", label: "0 (disabled)" },
-  { value: "1", label: "1" },
-  { value: "3", label: "3 (default)" },
-  { value: "5", label: "5" },
-  { value: "8", label: "8" },
-];
-
-/**
- * Cycling presets for `summarizerIdleTimeoutMs` (stored as strings; the
- * settings UI cycles string values). "0" is the disabling sentinel.
- */
-export const SUMMARIZER_IDLE_TIMEOUT_PRESETS: { value: string; label: string }[] = [
-  { value: "0", label: "0 (disabled)" },
-  { value: "10000", label: "10s" },
-  { value: "20000", label: "20s" },
-  { value: "45000", label: "45s (default)" },
-  { value: "90000", label: "90s" },
-];
-
-/**
- * Cycling presets for `summarizerMaxTimeoutMs` (stored as strings). "0" is
- * the disabling sentinel - no total-duration ceiling.
- */
-export const SUMMARIZER_MAX_TIMEOUT_PRESETS: { value: string; label: string }[] = [
-  { value: "0", label: "0 (disabled)" },
-  { value: "120000", label: "120s" },
-  { value: "180000", label: "180s (default)" },
-  { value: "300000", label: "300s" },
-  { value: "600000", label: "600s" },
 ];
 
 /**
@@ -274,12 +154,6 @@ export const AUTO_BUDGET_PRESETS: { value: string; label: string }[] = [
   { value: "0.9", label: "90%" },
 ];
 
-/** Choices for the prune-on setting (used by commands and settings overlay) */
-export const PRUNE_ON_MODES: { value: PruneOn; label: string }[] = [
-  { value: "agent-message", label: "On agent message" },
-  { value: "on-demand", label: "On demand" },
-];
-
 /** Extension config stored under the `condense` key in `<agent-dir>/settings.json` (agent-dir honors `PI_CODING_AGENT_DIR`). */
 export interface ContextPruneConfig {
   /** Whether to prune raw tool outputs from future LLM context */
@@ -294,67 +168,6 @@ export interface ContextPruneConfig {
   summarizerModel: string;
   /** Thinking/reasoning level to request for summarizer calls. */
   summarizerThinking: SummarizerThinking;
-  /** When to trigger summarization and pruning */
-  pruneOn: PruneOn;
-  /**
-   * Granularity of each pruning batch.
-   * - "turn"          : one summary per assistant turn (default)
-   * - "agent-message" : one summary per user → final-agent-message span
-   *                     (all turns between two user messages are merged)
-   */
-  batchingMode: BatchingMode;
-  /**
-   * Suppress the UI notification emitted when a batch is skipped — for either
-   * reason: (a) the summary would have been larger than the raw tool-result
-   * text (oversized), or (b) the batch was below `minBatchChars` and never
-   * sent to the summarizer (trivial). The frontier still advances in both
-   * cases; only the notification is silenced. Useful for sessions dominated
-   * by small tool calls where one or both fire on nearly every turn.
-   */
-  quietOversizedSkips: boolean;
-  /**
-   * Pre-flush guard. If the total raw `resultText` character count across all
-   * tool calls in a batch is below this threshold, the batch is skipped: no
-   * summarizer LLM call is made, no index entry is written, no summary
-   * message is injected, and the prune frontier advances past the batch so
-   * the same tool calls are not reconsidered on the next flush.
-   *
-   * Rationale: a short summary like "Tool X did Y" can already be 50–150
-   * chars per call. For very small batches (e.g. a 200-byte file read) the
-   * summary is near-identical in size or even larger than the raw input, so
-   * calling the LLM is wasted cost. The existing post-call `skipped-oversized`
-   * mechanism catches this AFTER the LLM round-trip; `minBatchChars` catches
-   * the obvious cases BEFORE it, at zero LLM cost.
-   *
-   * Set to `0` to disable the pre-flush guard entirely (every batch is sent
-   * to the summarizer; oversized skipping still applies after the fact).
-   *
-   * Default: 1000.
-   */
-  minBatchChars: number;
-  /**
-   * User-turn-groups a `context_tree_query` (recovery) output stays verbatim in
-   * context after recovery, before it reverts to the normal stub. Bounds the
-   * retrieve->re-stub->re-query loop without permanent retention. 0 disables
-   * (recovery output stubs immediately). Enforced at render time in pruner.ts
-   * (Phase 1) and chain-compressor.ts (eligibility), not at capture.
-   */
-  recoveryGraceTurns: number;
-  /**
-   * Idle (inactivity) timeout for a single summarizer stream call, in ms.
-   * Reset on every received stream event; armed before the first event so it
-   * also bounds time-to-first-token. If no event arrives within this window
-   * the call is aborted and classified transient (feeds the outage-fallback
-   * retry). 0 disables the idle timer. Default 45000.
-   */
-  summarizerIdleTimeoutMs: number;
-  /**
-   * Total-duration ceiling for a single summarizer stream call, in ms. Armed
-   * once at call start, never reset - a hard upper bound catching a stream
-   * that keeps dribbling events but never completes. Same transient/warning
-   * handling as the idle timeout. 0 disables the ceiling. Default 180000.
-   */
-  summarizerMaxTimeoutMs: number;
   /**
    * Tool names whose outputs must NEVER be pruned or summarized. Tool calls
    * with matching `toolName` are filtered out of the pruning capture path so
@@ -367,7 +180,7 @@ export interface ContextPruneConfig {
    *
    * Default is `[]` (empty) so behavior is preserved for existing configs and
    * we do not assume which skill-provided tools (e.g. todo*) the user has
-   * loaded. Users opt in via `/pruner protected-tools` or the settings file.
+   * loaded. Users opt in via `condense.protectedTools` in settings.json.
    *
    * Matched names are compared by exact tool name; missing / typoed names
    * are silently ignored (they simply never match any captured tool call).
@@ -381,35 +194,6 @@ export interface ContextPruneConfig {
    * Kill switch: set to [] in settings.json (`condense.protectedPaths`).
    */
   protectedPaths: string[];
-  /** Chain-level range compression for old closed chains beyond the rolling window. */
-  chainCompression: ChainCompressionConfig;
-  /** Replace failed toolCall argument bodies with compact stubs after a cooldown window. */
-  purgeErrors: ErrorPurgeConfig;
-  /**
-   * Pre-flush content-hash dedup pass. When `true`, each captured tool call
-   * is hashed by `(toolName, normalize(resultText))` and compared against
-   * records already in the indexer. Matches are registered as aliases of the
-   * original via `CUSTOM_TYPE_DEDUP_ALIAS` and removed from the batch BEFORE
-   * any summarizer LLM call. The duplicate's `ToolResultMessage` is then
-   * stub-replaced by `pruneMessages` using the original's short ref, and
-   * `context_tree_query` resolves the duplicate's id back to the original
-   * record via the alias map.
-   *
-   * Normalization is conservative: line-ending normalization (`\r\n` → `\n`),
-   * per-line trailing whitespace stripping, plus a final `trim()`. Internal
-   * whitespace, tabs, and capitalization are preserved so hashes only match
-   * for exact-content duplicates.
-   *
-   * V1 deliberately dedupes only against records ALREADY in the indexer
-   * (i.e. from earlier flushes). Intra-flush dedup is not yet implemented to
-   * avoid the case where a "canonical" batch is skipped as oversized or
-   * trivial, leaving dangling aliases.
-   *
-   * Default: `true` — low-risk free win. Set to `false` if you want to keep
-   * redundant raw outputs verbatim (e.g. debugging two reads of the same
-   * file).
-   */
-  dedupByContentHash: boolean;
   /**
    * Token-budget auto-flush trigger. A fraction in (0, 1] (a 0–1 share of the
    * context window, NOT a 0–100 percentage; e.g. 0.8 = flush at 80% of the
@@ -417,19 +201,15 @@ export interface ContextPruneConfig {
    * pending batches is forced at the end of
    * any tool-using turn once context usage reaches `threshold * contextWindow`
    * tokens OR 300,000 tokens (MAX_BUDGET_WINDOW in src/budget.ts), whichever
-   * comes first — regardless of `pruneOn`. The ceiling keeps the setting
+   * comes first. The ceiling keeps the setting
    * reachable on huge-window models, where 0.9 of 1M would mean 900k tokens; it
    * never binds on a model advertising 300k or less. An ADDITIONAL trigger on
-   * top of `pruneOn`, not a replacement.
+   * top of the post-reply flush, not a replacement.
    *
    * null (default) = disabled, preserving pre-feature behavior. Out-of-range
    * values (<= 0 or > 1) normalize to null.
    */
   autoBudgetThreshold: number | null;
-  /** Min chars (resultText.length) for a single tool result to spill to a sidecar file. */
-  spillThreshold: number;
-  /** Head-preview size in bytes kept inline as resultPreview on a spilled record. */
-  spillPreviewBytes: number;
   /**
    * Per-turn usage-fraction increase (0–1) that forces a flush, independent of
    * autoBudgetThreshold. The fraction is measured against the effective window
@@ -600,15 +380,48 @@ export const DEFAULT_CONFIG: ContextPruneConfig = {
   showPruneStatusLine: true,
   summarizerModel: "default",
   summarizerThinking: "default",
-  pruneOn: "agent-message",
-  batchingMode: "turn",
-  quietOversizedSkips: false,
-  minBatchChars: 2000,
-  recoveryGraceTurns: 3,
-  summarizerIdleTimeoutMs: 45000,
-  summarizerMaxTimeoutMs: 180000,
   protectedTools: [],
   protectedPaths: ["**/skills/**/*.md", "**/gauntlet-overrides.md", "**/gauntlet.md"],
+  autoBudgetThreshold: null,
+  budgetTurnDelta: null,
+  frontierGapThresholdTokens: null,
+  maxImagesPerRequest: null,
+};
+
+/** Fixed runtime tuning. Not settings: never read from or written to settings.json. */
+export const INTERNAL_DEFAULTS = {
+  /**
+   * Alias a tool call to an already-indexed record with the same tool name and
+   * normalized result text. Only records from earlier flushes count: aliasing
+   * within one flush could point at a batch that is then skipped.
+   */
+  dedupByContentHash: true,
+  /**
+   * Batches with less raw result text than this skip the summarizer: their
+   * summary would be about as large as the input. The frontier still advances.
+   */
+  minBatchChars: 2000,
+  /**
+   * User-turn-groups a `context_tree_query` output stays verbatim before it
+   * reverts to a stub. Bounds the retrieve->re-stub->re-query loop.
+   */
+  recoveryGraceTurns: 3,
+  /** Min chars for a single tool result to spill to a sidecar file. */
+  spillThreshold: 65536,
+  /** Head-preview bytes kept inline on a spilled record. */
+  spillPreviewBytes: 2048,
+  /**
+   * Summarizer inactivity timeout. Armed before the first stream event and
+   * reset on each one, so it also bounds time-to-first-token.
+   */
+  summarizerIdleTimeoutMs: 45000,
+  /** Total ceiling for one summarizer call, for a stream that dribbles without completing. */
+  summarizerMaxTimeoutMs: 180000,
+  purgeErrors: {
+    enabled: true,
+    cooldownTurns: 2,
+    minArgChars: 500,
+  },
   chainCompression: {
     enabled: true,
     rollingWindow: 3,
@@ -617,19 +430,7 @@ export const DEFAULT_CONFIG: ContextPruneConfig = {
     stripFinalAssistantThinking: true,
     fuseRangeSummary: true,
   },
-  purgeErrors: {
-    enabled: true,
-    cooldownTurns: 2,
-    minArgChars: 500,
-  },
-  dedupByContentHash: true,
-  autoBudgetThreshold: null,
-  spillThreshold: 65536,
-  spillPreviewBytes: 2048,
-  budgetTurnDelta: null,
-  frontierGapThresholdTokens: null,
-  maxImagesPerRequest: null,
-};
+} as const;
 
 // ── Captured batch ─────────────────────────────────────────────────────────
 
@@ -668,9 +469,9 @@ export interface CapturedBatch {
    * Grouping key assigned by `captureUnindexedBatchesFromSession`.
    * Increments for each user message seen while walking the branch.
    * Batches from the live `turn_end` path do NOT have this field set
-   * (they are always emitted one-per-turn regardless of batchingMode).
-   * Used by `groupBatchesByMode` to merge turns within the same
-   * user → agent-message span when batchingMode === "agent-message".
+   * (they are always emitted one-per-turn).
+   * Used by `groupBatchesByAgentMessage` to merge turns within the same
+   * user → agent-message span.
    */
   userTurnGroup?: number;
 }
@@ -772,7 +573,7 @@ export interface ContextMetricsSnapshot {
   frontierGapTokens: number;
 }
 
-export type FlushTrigger = "budget" | "delta" | "frontier-gap" | "settled" | "next-prompt" | "manual" | "rearmed";
+export type FlushTrigger = "budget" | "delta" | "frontier-gap" | "settled" | "next-prompt" | "rearmed";
 
 /** Payload of CUSTOM_TYPE_FLUSH_METRICS. */
 export interface FlushMetricsEntry {
@@ -863,81 +664,25 @@ export interface PruneFrontier {
   outcome: PruneFrontierOutcome;
 }
 
-/**
- * Progress callback invoked by `flushPending` when processing batches sequentially.
- * Only fired when the caller passes `onProgress` in `FlushOptions` (i.e. `/pruner now`).
- */
-export type ProgressCallback = (
-  index: number,
-  total: number,
-  batch: CapturedBatch,
-  stage: "start" | "done" | "skipped",
-) => void;
-
-/** Live text-progress callback for a batch currently being summarized. */
-export type BatchTextProgressCallback = (
-  index: number,
-  total: number,
-  batch: CapturedBatch,
-  receivedChars: number,
-) => void;
-
 /** Options accepted by `flushPending`. */
 export interface FlushOptions {
-  /** Delivery path: "runtime" uses sendMessage/steer (default); "session" writes directly to session. */
-  delivery?: "runtime" | "session";
-  /**
-   * When provided, batches are processed sequentially (one LLM call each) instead of
-   * in parallel, and this callback is invoked before/after each batch. Used by
-   * `/pruner now` to drive the multi-row progress overlay.
-   */
-  onProgress?: ProgressCallback;
-  /**
-   * When provided, receives the number of summary characters streamed so far for
-   * the currently-running batch. Used by `/pruner now` to show live progress.
-   */
-  onBatchTextProgress?: BatchTextProgressCallback;
-  /**
-   * Pre-captured batches from a prior `capturePendingBatches()` call.
-   * When set, `flushPending` skips the internal capture step and uses these directly.
-   * Avoids double-capture when the caller needs to know the batch count before
-   * opening the progress overlay.
-   */
-  previewedBatches?: CapturedBatch[];
   /**
    * Abort signal — when fired the in-flight summarization is cancelled and
    * `flushPending` returns `{ ok: false, reason: "aborted" }` without advancing
    * the frontier. All pending batches are restored so the next flush can retry.
    */
   signal?: AbortSignal;
-  /** Which trigger initiated this flush. Defaults to "manual" when absent. */
-  trigger?: FlushTrigger;
+  /** Which trigger initiated this flush. */
+  trigger: FlushTrigger;
 }
 
 /** Options for a single summarizeBatch() call. */
 export interface SummarizeBatchOptions {
-  /** Receives the number of summary text characters streamed so far. */
-  onTextProgress?: (receivedChars: number) => void;
+  /** Overrides for tests and replay; 0 disables a timer. Absent => INTERNAL_DEFAULTS. */
+  timeouts?: { idleTimeoutMs?: number; maxTimeoutMs?: number };
   /**
    * Abort signal — when fired the in-flight stream call is cancelled and the
    * batch is treated as aborted (not a summarizer failure).
-   */
-  signal?: AbortSignal;
-  /**
-   * Session-scoped outage-fallback controller. When present AND a distinct
-   * fallback model exists, runSummarization routes/retries via the controller
-   * (see src/summarizer-fallback.ts). Absent => today's single-attempt behavior.
-   */
-  controller?: FallbackController;
-}
-
-/** Options for summarizeBatches() when callers want live per-batch text progress. */
-export interface SummarizeBatchesOptions {
-  /** Receives streamed summary text character counts for each batch. */
-  onBatchTextProgress?: BatchTextProgressCallback;
-  /**
-   * Abort signal forwarded to every individual summarizeBatch() call.
-   * When fired, all in-flight stream calls are cancelled.
    */
   signal?: AbortSignal;
   /**

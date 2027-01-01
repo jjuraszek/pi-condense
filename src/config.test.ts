@@ -3,8 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as types from "./types.js";
-import { DEFAULT_CONFIG } from "./types.js";
+import { DEFAULT_CONFIG, INTERNAL_DEFAULTS } from "./types.js";
 import type { ContextPruneConfig } from "./types.js";
 
 /**
@@ -117,7 +116,7 @@ describe("condense-only save", () => {
 describe("internal tuning knobs", () => {
   it("are fixed outside the persisted settings", () => {
     expect(Object.keys(DEFAULT_CONFIG).sort()).toEqual(RETAINED_KEYS);
-    expect((types as Record<string, unknown>).INTERNAL_DEFAULTS).toEqual({
+    expect(INTERNAL_DEFAULTS).toEqual({
       dedupByContentHash: true,
       minBatchChars: 2000,
       recoveryGraceTurns: 3,
@@ -199,146 +198,6 @@ describe("loadConfig protectedPaths", () => {
       const config = await loadConfig();
       expect(config.protectedPaths).toEqual(protectedPaths);
     }
-  });
-});
-
-describe("loadConfig pruneOn normalization", () => {
-  it("keeps on-demand and falls back to the default for an unknown value", async () => {
-    await writeContextPrune({ pruneOn: "on-demand" });
-    expect((await loadConfig()).pruneOn).toBe("on-demand");
-    await writeContextPrune({ pruneOn: "every-turn" });
-    expect((await loadConfig()).pruneOn).toBe(DEFAULT_CONFIG.pruneOn);
-  });
-});
-
-describe("loadConfig idle cleanup normalization", () => {
-  it.each([undefined, {}, { enabled: false, rollingWindow: 5, fuseRangeSummary: false }])(
-    "defaults the idle threshold in old or partial settings (%j)", async (chainCompression) => {
-      await writeContextPrune({ chainCompression });
-      expect((await loadConfig()).chainCompression).toEqual({
-        ...DEFAULT_CONFIG.chainCompression, ...chainCompression, idleCleanupMinutes: 60,
-      });
-    },
-  );
-
-  it.each([undefined, null, 0, -1, "60", false, {}, [], NaN, Infinity, -Infinity].map((idleCleanupMinutes) => ({ idleCleanupMinutes })))(
-    "falls back to 60 for an invalid threshold (%j)", async ({ idleCleanupMinutes }) => {
-      await writeContextPrune({ chainCompression: { idleCleanupMinutes } });
-      expect((await loadConfig()).chainCompression).toEqual(DEFAULT_CONFIG.chainCompression);
-    },
-  );
-
-  it("rejects a non-finite JSON number", async () => {
-    await writeFile(settingsPath(), '{"contextPrune":{"chainCompression":{"idleCleanupMinutes":1e400}}}');
-    expect((await loadConfig()).chainCompression.idleCleanupMinutes).toBe(60);
-  });
-
-  it.each([0.5, 60, 180, 480, 1440])("keeps and round-trips %s minutes without rounding", async (idleCleanupMinutes) => {
-    await writeContextPrune({ chainCompression: { idleCleanupMinutes, rollingWindow: 5, fuseRangeSummary: false } });
-    const config = await loadConfig();
-    expect(config.chainCompression).toEqual({
-      ...DEFAULT_CONFIG.chainCompression, idleCleanupMinutes, rollingWindow: 5, fuseRangeSummary: false,
-    });
-    await saveConfig(config);
-    expect(await loadConfig()).toEqual(config);
-  });
-});
-
-describe("loadConfig recoveryGraceTurns normalization", () => {
-  it("preserves an explicit 0", async () => {
-    await writeContextPrune({ recoveryGraceTurns: 0 });
-    const config = await loadConfig();
-    expect(config.recoveryGraceTurns).toBe(0);
-  });
-
-  it("falls back to the default for a negative value", async () => {
-    await writeContextPrune({ recoveryGraceTurns: -1 });
-    const config = await loadConfig();
-    expect(config.recoveryGraceTurns).toBe(DEFAULT_CONFIG.recoveryGraceTurns);
-  });
-
-  it("falls back to the default for NaN", async () => {
-    await writeContextPrune({ recoveryGraceTurns: Number.NaN });
-    const config = await loadConfig();
-    expect(config.recoveryGraceTurns).toBe(DEFAULT_CONFIG.recoveryGraceTurns);
-  });
-
-  it("floors a fractional value", async () => {
-    await writeContextPrune({ recoveryGraceTurns: 2.7 });
-    const config = await loadConfig();
-    expect(config.recoveryGraceTurns).toBe(2);
-  });
-
-  it("falls back to the default when unset", async () => {
-    await writeContextPrune({});
-    const config = await loadConfig();
-    expect(config.recoveryGraceTurns).toBe(DEFAULT_CONFIG.recoveryGraceTurns);
-  });
-});
-
-describe("loadConfig summarizer timeout normalization", () => {
-  it("defaults both timeouts when absent", async () => {
-    await writeContextPrune({});
-    const config = await loadConfig();
-    expect(config.summarizerIdleTimeoutMs).toBe(45000);
-    expect(config.summarizerMaxTimeoutMs).toBe(DEFAULT_CONFIG.summarizerMaxTimeoutMs);
-    expect(config.summarizerMaxTimeoutMs).toBe(180000);
-  });
-
-  it("preserves an explicit legacy 20s idle timeout", async () => {
-    await writeContextPrune({ summarizerIdleTimeoutMs: 20000 });
-    const config = await loadConfig();
-    expect(config.summarizerIdleTimeoutMs).toBe(20000);
-  });
-
-  it("preserves explicit 0 (disabled) for both", async () => {
-    await writeContextPrune({ summarizerIdleTimeoutMs: 0, summarizerMaxTimeoutMs: 0 });
-    const config = await loadConfig();
-    expect(config.summarizerIdleTimeoutMs).toBe(0);
-    expect(config.summarizerMaxTimeoutMs).toBe(0);
-  });
-
-  it("falls back to default for a negative idle timeout", async () => {
-    await writeContextPrune({ summarizerIdleTimeoutMs: -5 });
-    const config = await loadConfig();
-    expect(config.summarizerIdleTimeoutMs).toBe(DEFAULT_CONFIG.summarizerIdleTimeoutMs);
-  });
-
-  it("falls back to default for NaN max timeout", async () => {
-    // JSON.stringify serializes NaN to null; normalize's typeof-number guard rejects it.
-    await writeContextPrune({ summarizerMaxTimeoutMs: Number.NaN });
-    const config = await loadConfig();
-    expect(config.summarizerMaxTimeoutMs).toBe(DEFAULT_CONFIG.summarizerMaxTimeoutMs);
-  });
-
-  it("floors a fractional idle timeout", async () => {
-    await writeContextPrune({ summarizerIdleTimeoutMs: 1234.9 });
-    const config = await loadConfig();
-    expect(config.summarizerIdleTimeoutMs).toBe(1234);
-  });
-});
-
-describe("loadConfig backward compatibility with removed thinkingStrip key", () => {
-  it("loads without error and round-trips a stale contextPrune.thinkingStrip block unchanged", async () => {
-    const stale = { enabled: true, keepLastTurns: 16 };
-    await writeContextPrune({ thinkingStrip: stale });
-
-    const config = await loadConfig();
-
-    // thinkingStrip is no longer a recognized key: DEFAULT_CONFIG carries no
-    // such field, so nothing reads or acts on it.
-    expect((DEFAULT_CONFIG as unknown as Record<string, unknown>).thinkingStrip).toBeUndefined();
-    // normalize() spreads { ...DEFAULT_CONFIG, ...existing } and re-spreads
-    // the merge, so the unrecognized key survives verbatim on the loaded value.
-    expect((config as unknown as Record<string, unknown>).thinkingStrip).toEqual(stale);
-
-    // saveConfig() re-serializes the same config object it's given, so the
-    // stale block written above must still be present, byte-equivalent, after
-    // a full load -> save round trip through the real settingsPath() file.
-    await saveConfig(config);
-    const raw = await readFile(settingsPath(), "utf-8");
-    const written = JSON.parse(raw);
-    expect(written.condense.thinkingStrip).toEqual(stale);
   });
 });
 
@@ -469,31 +328,5 @@ describe("persistConfig (#15)", () => {
     expect(calls[0].type).toBe("error");
     expect(calls[0].message).toContain(settingsPath());
     expect(calls[0].message).toContain("undefined");
-  });
-});
-
-describe("idleCleanupMinutes default 60", () => {
-  it("defaults missing idleCleanupMinutes to 60 while preserving persisted 180", async () => {
-    expect(DEFAULT_CONFIG.chainCompression.idleCleanupMinutes).toBe(60);
-    await writeContextPrune({});
-    expect((await loadConfig()).chainCompression.idleCleanupMinutes).toBe(60);
-    await writeContextPrune({ chainCompression: { idleCleanupMinutes: 180 } });
-    expect((await loadConfig()).chainCompression.idleCleanupMinutes).toBe(180);
-  });
-});
-
-describe("loadConfig minBatchChains normalization", () => {
-  it("defaults missing and invalid minBatchChains to 5 while preserving valid integers", async () => {
-    expect(DEFAULT_CONFIG.chainCompression.minBatchChains).toBe(5);
-    await writeContextPrune({});
-    expect((await loadConfig()).chainCompression.minBatchChains).toBe(5);
-    for (const bad of [0, -1, 2.5, Number.NaN, Number.POSITIVE_INFINITY, null, "5"]) {
-      await writeContextPrune({ chainCompression: { minBatchChains: bad } });
-      expect((await loadConfig()).chainCompression.minBatchChains).toBe(5);
-    }
-    for (const good of [1, 7]) {
-      await writeContextPrune({ chainCompression: { minBatchChains: good } });
-      expect((await loadConfig()).chainCompression.minBatchChains).toBe(good);
-    }
   });
 });

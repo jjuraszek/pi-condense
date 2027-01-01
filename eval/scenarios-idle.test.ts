@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { seedEntries, type Scenario } from "./scenario";
-import { IDLE_PIPELINE_SETTINGS, PIPELINE_SETTINGS, corpusHash, settingsHash } from "./config";
+import { PIPELINE_SETTINGS, corpusHash, settingsHash } from "./config";
 import { detectChains } from "../src/chain-detector";
 import { isProtected } from "../src/protected";
 import { idleCleanupDue } from "../src/idle-pause";
-import { captureUnindexedBatchesFromSession, groupBatchesByMode, projectBranchMessages } from "../src/batch-capture";
+import { captureUnindexedBatchesFromSession, groupBatchesByAgentMessage, projectBranchMessages } from "../src/batch-capture";
+import { INTERNAL_DEFAULTS } from "../src/types";
 import { idleFlushIndexed } from "./session";
 
 const directory = `${import.meta.dir}/scenarios-idle`;
@@ -22,7 +23,7 @@ test("skill twins share synthetic history and differ only in pause metadata", ()
   expect(fresh.judged?.expected).toContain(fresh.mechanical.contains![0]);
 });
 
-test("workflow twins cover summarized, zero-summary, and interrupted partial chains", () => {
+test("workflow twins cover summarized, zero-summary, and interrupted chains", () => {
   const fresh = scenarios.find(s => s.id === "plan-progress-continue");
   expect(fresh, "workflow fixture is required").toBeDefined();
   if (!fresh) return;
@@ -37,14 +38,16 @@ test("workflow twins cover summarized, zero-summary, and interrupted partial cha
   const entries = seedEntries(fresh.history);
   const chains = detectChains(projectBranchMessages(entries));
   expect(chains).toHaveLength(3);
-  const batches = groupBatchesByMode(captureUnindexedBatchesFromSession(entries, { isSummarized: () => false },
-    (tool, args) => isProtected(tool, args, IDLE_PIPELINE_SETTINGS)), IDLE_PIPELINE_SETTINGS.batchingMode);
-  const summarized = (batch: typeof batches[number]) => batch.toolCalls.reduce((n, c) => n + c.resultText.length, 0) >= IDLE_PIPELINE_SETTINGS.minBatchChars;
+  const batches = groupBatchesByAgentMessage(captureUnindexedBatchesFromSession(entries, { isSummarized: () => false },
+    (tool, args) => isProtected(tool, args, PIPELINE_SETTINGS)));
+  const size = (batch: typeof batches[number]) => batch.toolCalls.reduce((n, c) => n + c.resultText.length, 0);
+  expect(batches.map(size)).toEqual([4391, 218, 4391]);
+  const summarized = (batch: typeof batches[number]) => size(batch) >= INTERNAL_DEFAULTS.minBatchChars;
   expect(chains.map(chain => batches.filter(b => b.toolCalls.some(c => chain.middleToolCallIds.includes(c.toolCallId))).map(summarized)))
-    .toEqual([[true], [false], [true, false]]);
+    .toEqual([[true], [false], [true]]);
   const skipped = batches.filter(b => !summarized(b)).flatMap(b => b.toolCalls);
   expect(skipped.map(c => c.toolCallId)).toEqual(fresh.unsummarizedIds!);
-  expect(skipped.map(c => c.toolName)).toEqual(["plan_tracker", "phase_tracker", "plan_tracker", "phase_tracker"]);
+  expect(skipped.map(c => c.toolName)).toEqual(["plan_tracker", "phase_tracker"]);
   const results = batches.flatMap(b => b.toolCalls);
   expect(new Set(results.map(c => `${c.toolName}:${c.resultText.trim()}`)).size).toBe(results.length);
   const plans = results.filter(c => c.toolName === "plan_tracker");
@@ -60,26 +63,25 @@ test.each(scenarios)("$id reaches only the intended idle arm", s => {
   const now = Date.UTC(2026, 10, 17);
   const entries = seedEntries(s.history, now - (s.seedAgeMinutes ?? 0) * 60000);
   const branch = entries.filter(e => e.type !== "session");
-  expect(idleCleanupDue({ branch, now, thresholdMinutes: IDLE_PIPELINE_SETTINGS.chainCompression.idleCleanupMinutes })).toBe(Boolean(s.twinOf));
+  expect(idleCleanupDue({ branch, now, thresholdMinutes: INTERNAL_DEFAULTS.chainCompression.idleCleanupMinutes })).toBe(Boolean(s.twinOf));
   const chains = detectChains(branch.map(e => (e as any).message));
   expect(chains.length).toBeGreaterThan(0);
-  expect(chains.length).toBeLessThanOrEqual(PIPELINE_SETTINGS.chainCompression.rollingWindow);
+  expect(chains.length).toBeLessThanOrEqual(INTERNAL_DEFAULTS.chainCompression.rollingWindow);
   for (const chain of chains) {
     expect(chain.finalAssistantTimestamp).not.toBeNull();
     const calls = s.history.flatMap(t => t.role === "assistant" ? t.toolCalls ?? [] : []);
-    expect(calls.some(c => chain.middleToolCallIds.includes(c.id) && !isProtected(c.name, c.arguments, IDLE_PIPELINE_SETTINGS))).toBe(true);
+    expect(calls.some(c => chain.middleToolCallIds.includes(c.id) && !isProtected(c.name, c.arguments, PIPELINE_SETTINGS))).toBe(true);
   }
   expect(JSON.stringify(s)).not.toMatch(/\/Users\/|@|sk-|ghp_|https?:/);
   expect(s.mechanical.contains?.length).toBeGreaterThan(0);
   if (s.twinOf) {
     expect(scenarios.some(f => f.id === s.twinOf && !f.twinOf)).toBe(true);
-    expect(s.seedAgeMinutes!).toBeGreaterThan(IDLE_PIPELINE_SETTINGS.chainCompression.idleCleanupMinutes);
+    expect(s.seedAgeMinutes!).toBeGreaterThan(INTERNAL_DEFAULTS.chainCompression.idleCleanupMinutes);
   }
 });
 
 test("fresh seed clock preserves the seven-case comparison keys", async () => {
-  expect(IDLE_PIPELINE_SETTINGS.protectedTools).toEqual([]);
-  expect(IDLE_PIPELINE_SETTINGS).toEqual({ ...PIPELINE_SETTINGS, chainCompression: { ...PIPELINE_SETTINGS.chainCompression, idleCleanupMinutes: 180 } });
+  expect(PIPELINE_SETTINGS.protectedTools).toEqual([]);
   const names = readdirSync(`${import.meta.dir}/scenarios`).filter(f => f.endsWith(".ts"));
   const corpus = corpusHash(names.map(path => ({ path, bytes: readFileSync(`${import.meta.dir}/scenarios/${path}`) })));
   const { readReport } = await import("./report");
@@ -95,6 +97,6 @@ test("fresh seed clock preserves the seven-case comparison keys", async () => {
     expect(Date.parse(entries.at(-1)!.timestamp)).toBe(now);
     expect(entries[0].timestamp).toBe(entries[1].timestamp);
     for (let i = 2; i < entries.length; i++) expect(Date.parse(entries[i].timestamp) - Date.parse(entries[i - 1].timestamp)).toBe(1000);
-    expect(idleCleanupDue({ branch: entries.filter(e => e.type !== "session"), now, thresholdMinutes: 180 })).toBe(false);
+    expect(idleCleanupDue({ branch: entries.filter(e => e.type !== "session"), now, thresholdMinutes: INTERNAL_DEFAULTS.chainCompression.idleCleanupMinutes })).toBe(false);
   }
 });

@@ -4,7 +4,7 @@ import {
   captureUnindexedBatchesFromSession,
   deriveLiveTurnIndex,
   extractToolResultText,
-  groupBatchesByMode,
+  groupBatchesByAgentMessage,
   imageDigest,
   imageMarkerDigests,
   projectBranchMessages,
@@ -43,8 +43,8 @@ test("agent-message grouping merges every batch of one user turn and keeps unkey
   const keyed = captureUnindexedBatchesFromSession(branch, { isSummarized: () => false }, () => false);
   const unkeyed = keyed.map(({ userTurnGroup: _group, ...batch }) => batch);
   const ids = (batches: CapturedBatch[]) => batches.map(batch => batch.toolCalls.map(call => call.toolCallId));
-  expect(ids(groupBatchesByMode(keyed))).toEqual([["a", "b"], ["c"]]);
-  expect(ids(groupBatchesByMode(unkeyed))).toEqual([["a"], ["b"], ["c"]]);
+  expect(ids(groupBatchesByAgentMessage(keyed))).toEqual([["a", "b"], ["c"]]);
+  expect(ids(groupBatchesByAgentMessage(unkeyed))).toEqual([["a"], ["b"], ["c"]]);
 });
 
 function toolCall(overrides: Partial<CapturedToolCall> = {}): CapturedToolCall {

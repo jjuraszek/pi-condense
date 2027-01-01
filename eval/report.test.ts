@@ -245,7 +245,6 @@ describe("offline orchestration boundary", () => {
     expect(h.messages.join("\n")).toContain("fresh 3/3, paused 3/3");
     const r = readReport(h.writes.get(`/temp/${baselineName(SUMMARIZER_MODELS[0])}`)!);
     expect(r.scenarios.find(s => s.id === "paused")?.twinOf).toBe("fresh");
-    expect((r.settings as any).chainCompression.idleCleanupMinutes).toBe(180);
   });
   test("7x3 per model writes failing baselines only after all jobs and isolates environments", async () => {
     const h = harness();
