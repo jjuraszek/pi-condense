@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, it, expect, jest } from "bun:test";
+import { afterEach, beforeEach, describe, it, expect, jest, spyOn } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureBatch, projectBranchMessages } from "./batch-capture.js";
+import * as contextMetrics from "./context-metrics.js";
 import { ToolCallIndexer } from "./indexer.js";
 import { StatsAccumulator } from "./stats.js";
 import { supersededStub } from "./supersede.js";
@@ -202,13 +203,44 @@ function frontierEntry(turnIndex: number, toolCallId: string): any {
 }
 
 async function fireTurn(handlers: Map<string, any>, ctx: any, branch: any[], toolCallId: string, text: string, runLocalIndex: number) {
-  const t = Date.now();
-  const [, assistant, result] = pendingBatchEntries(toolCallId, text, t);
-  branch.push(assistant, result);
-  await handlers.get("turn_end")!(
-    { message: assistant.message, toolResults: [result.message], turnIndex: runLocalIndex },
-    ctx,
-  );
+  const [, ...turn] = pendingBatchEntries(toolCallId, text, Date.now());
+  await endTurn(handlers, ctx, branch, turn, runLocalIndex);
+}
+
+async function endTurn(handlers: Map<string, any>, ctx: any, branch: any[], turn: any[], runLocalIndex: number) {
+  branch.push(...turn);
+  const [assistant, ...results] = turn.map((entry) => entry.message);
+  await handlers.get("turn_end")!({ message: assistant, toolResults: results, turnIndex: runLocalIndex }, ctx);
+}
+
+// One turn holding 20,000 visible tokens, the least the budget trigger accepts,
+// split over two results so neither reaches the spill threshold.
+function budgetSizedTurn(...ids: [string, string]): any[] {
+  const timestamp = Date.now();
+  return [
+    { type: "message", message: { role: "assistant", content: ids.map((id) => ({ type: "toolCall", id, name: "read", arguments: {} })) } },
+    ...ids.map((id, i) => ({
+      type: "message",
+      message: { role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: id.padEnd(40_000, "x") }], timestamp: timestamp + i },
+    })),
+  ];
+}
+
+// The mid-run flush lever for tests with small results: budgetTurnDelta has no
+// pending-output floor, and growUsage passes it on every gate evaluation but the
+// first, which only sets the baseline.
+const DELTA_LEVER = { autoBudgetThreshold: null, budgetTurnDelta: 0.1 } as const;
+
+function growUsage(ctx: any) {
+  let tokens = 0;
+  ctx.getContextUsage = () => ({ tokens: (tokens += 50_000), contextWindow: 1_000_000 });
+}
+
+// Spends the baseline evaluation on a turn whose result never reaches the
+// branch, so the flush-time rescan leaves it out of the flush under test.
+async function startUsageGrowth(handlers: Map<string, any>, ctx: any) {
+  growUsage(ctx);
+  await fireTurn(handlers, ctx, [], "tc-baseline", "baseline", 0);
 }
 
 // Boots a fresh index.ts extension instance against an isolated agent dir +
@@ -419,7 +451,7 @@ describe("skip notifications", () => {
     { outcome: "skipped-deduped", texts: ["z".repeat(2100), "z".repeat(2100)], summary: "[[1:read]] summary" },
   ])("$outcome is recorded without notifying", async ({ outcome, texts, summary }) => {
     const branch: any[] = [];
-    const { handlers, ctx, notifications, appended } = await boot({ branch });
+    const { handlers, ctx, notifications, appended } = await boot({ branch, ...DELTA_LEVER });
     const previousStream = streamImpl;
     streamImpl = () => ({
       async *[Symbol.asyncIterator]() {},
@@ -427,6 +459,7 @@ describe("skip notifications", () => {
     });
     try {
       await handlers.get("session_start")!({}, ctx);
+      await startUsageGrowth(handlers, ctx);
       for (const [i, text] of texts.entries()) await fireTurn(handlers, ctx, branch, `skip${i}`, text, i);
     } finally {
       streamImpl = previousStream;
@@ -585,20 +618,27 @@ describe("reload rearm (issue #6)", () => {
     ).rejects.toThrow();
   });
 
-  it("rearms the turn_end budget gate after a reload so recovered pending work still flushes", async () => {
-    const { handlers, ctx, appended } = await boot();
+  it("rearms the turn_end gate after a reload so recovered pending work still flushes", async () => {
+    const { handlers, ctx, appended } = await boot(DELTA_LEVER);
 
     await handlers.get("session_start")!({}, ctx);
+    growUsage(ctx);
+    const callsBefore = summarizerCalls;
+    await handlers.get("turn_end")!(
+      { toolResults: [], message: { role: "assistant", content: [{ type: "text", text: "hi" }] }, turnIndex: 1 },
+      ctx,
+    );
+    expect(summarizerCalls).toBe(callsBefore);
 
     // Gate reachable without a fresh turn_end batch: the reload probe found
-    // recoverable work, so the budget-crossing turn_end below must flush it
+    // recoverable work, so the turn_end below, whose usage jumped, must flush it
     // even though event.toolResults is empty.
     await handlers.get("turn_end")!(
       { toolResults: [], message: { role: "assistant", content: [{ type: "text", text: "hi" }] }, turnIndex: 2 },
       ctx,
     );
 
-    expect(summarizerCalls).toBeGreaterThan(0);
+    expect(summarizerCalls).toBe(callsBefore + 1);
 
     const indexEntry = appended.find((e) => e.type === "context-prune-index");
     expect(indexEntry).toBeDefined();
@@ -615,7 +655,7 @@ describe("reload rearm (issue #6)", () => {
 
     const callsAfterFirstFlush = summarizerCalls;
 
-    // Second identical turn_end: the flag was cleared by the first flush, and
+    // Next turn_end, with usage up again: the flag was cleared by the first flush, and
     // the work is now summarized, so this must not re-trigger the summarizer.
     await handlers.get("turn_end")!(
       { toolResults: [], message: { role: "assistant", content: [{ type: "text", text: "hi" }] }, turnIndex: 3 },
@@ -649,16 +689,19 @@ describe("reload rearm (issue #6)", () => {
   });
 
 it("/pruner on rearms the gate so work recovered from a disabled stretch flushes", async () => {
-  const { handlers, commands, ctx, appended } = await boot({ enabled: false });
+  const { handlers, commands, ctx, appended } = await boot({ enabled: false, ...DELTA_LEVER });
   await handlers.get("session_start")!({}, ctx);
+  growUsage(ctx);
   const callsBefore = summarizerCalls;
 
-  const budgetTurn = { toolResults: [], message: { role: "assistant", content: [{ type: "text", text: "hi" }] }, turnIndex: 2 };
-  await handlers.get("turn_end")!(budgetTurn, ctx);
+  const textTurn = { toolResults: [], message: { role: "assistant", content: [{ type: "text", text: "hi" }] }, turnIndex: 2 };
+  await handlers.get("turn_end")!(textTurn, ctx);
+  await handlers.get("turn_end")!(textTurn, ctx);
   expect(summarizerCalls).toBe(callsBefore);
 
   await commands.get("pruner")!("on", ctx);
-  await handlers.get("turn_end")!(budgetTurn, ctx);
+  await handlers.get("turn_end")!(textTurn, ctx);
+  await handlers.get("turn_end")!(textTurn, ctx);
 
   expect(summarizerCalls).toBe(callsBefore + 1);
   const fm = appended.filter((e) => e.type === "context-prune-flush-metrics");
@@ -672,7 +715,7 @@ it("/pruner on rearms the gate so work recovered from a disabled stretch flushes
     // fail because of the probe." The probe's own try/catch in session_start
     // can only observe a failure if the branch rescan actually propagates
     // one out of capturePendingBatches for this call site.
-    const { handlers, ctx } = await boot();
+    const { handlers, ctx } = await boot(DELTA_LEVER);
 
     let getBranchCalls = 0;
     const realGetBranch = ctx.sessionManager.getBranch;
@@ -706,21 +749,25 @@ it("/pruner on rearms the gate so work recovered from a disabled stretch flushes
     // rearmedPending must have stayed false: a toolResult-free turn_end must
     // not reach the budget/delta gate (the observable proxy for the flag,
     // exercised elsewhere in this file), so no flush/summarizer call happens.
+    // The second turn is the one whose usage jump would flush.
+    growUsage(ctx);
     const callsBefore = summarizerCalls;
-    await handlers.get("turn_end")!(
-      { toolResults: [], message: { role: "assistant", content: [{ type: "text", text: "hi" }] }, turnIndex: 2 },
-      ctx,
-    );
+    for (const turnIndex of [2, 3]) {
+      await handlers.get("turn_end")!(
+        { toolResults: [], message: { role: "assistant", content: [{ type: "text", text: "hi" }] }, turnIndex },
+        ctx,
+      );
+    }
     expect(summarizerCalls).toBe(callsBefore);
   });
 
-  it("non-rearmed turn_end with an all-excluded batch does not evaluate the budget gate (main parity)", async () => {
+  it("non-rearmed turn_end with an all-excluded batch does not evaluate the flush gates (main parity)", async () => {
     // Regression for the rearmed=false path: a turn whose toolResults are
     // entirely protected (so trimBatchToPendingRange yields null) must
     // return before touching previousFraction or the budget/delta gate —
     // exactly main's `if (!batch) return;` — even when pendingBatches
     // already holds a batch queued by an earlier turn.
-    const { handlers, ctx, appended } = await boot({ branch: [], protectedTools: ["secret_tool"] });
+    const { handlers, ctx, appended } = await boot({ branch: [], protectedTools: ["secret_tool"], ...DELTA_LEVER });
 
     await handlers.get("session_start")!({}, ctx);
 
@@ -742,7 +789,7 @@ it("/pruner on rearms the gate so work recovered from a disabled stretch flushes
     const callsBeforeTurn2 = summarizerCalls;
 
     // Turn 2: every tool call is protected, so trimBatchToPendingRange
-    // returns null — but usage now crosses the budget threshold. Main
+    // returns null — but usage now jumps past the delta. Main
     // returns before the gate for this turn; the leftover batch from turn 1
     // must not cause a flush here.
     ctx.getContextUsage = () => ({ tokens: 900000, contextWindow: 1000000 });
@@ -1082,26 +1129,18 @@ it("/pruner on rearms the gate so work recovered from a disabled stretch flushes
 
   it("budget trigger takes precedence over frontier-gap when both conditions are met at turn_end (#13)", async () => {
     const { handlers, ctx, appended } = await boot({
+      branch: [],
       autoBudgetThreshold: 0.5,
       frontierGapThresholdTokens: 10,
     });
 
     await handlers.get("session_start")!({}, ctx);
 
-    // Usage fraction 0.9 crosses the 0.5 budget threshold; defaultBranch()'s
+    // Usage fraction 0.9 crosses the 0.5 budget threshold; the turn's
     // un-pruned tail also crosses the 10-token gap threshold. Budget must win.
     ctx.getContextUsage = () => ({ tokens: 900000, contextWindow: 1000000 });
 
-    await handlers.get("turn_end")!(
-      {
-        message: { role: "assistant", content: [{ type: "toolCall", id: "tc1", name: "read", arguments: {} }] },
-        toolResults: [
-          { role: "toolResult", toolCallId: "tc1", toolName: "read", content: [{ type: "text", text: "x".repeat(400) }], timestamp: Date.now() },
-        ],
-        turnIndex: 2,
-      },
-      ctx,
-    );
+    await endTurn(handlers, ctx, ctx.sessionManager.getBranch(), budgetSizedTurn("tc1", "tc2"), 2);
 
     const flushMetricsEntries = appended.filter((e) => e.type === "context-prune-flush-metrics");
     expect(flushMetricsEntries.length).toBe(1);
@@ -1270,17 +1309,17 @@ describe("supersede floor cadence (spec 2026-09-07)", () => {
 
   it("an indexed flush whose unprotected result precedes the older read stubs it", async () => {
     const branch: any[] = [];
-    const { handlers, ctx, appended } = await boot({ protectedPaths: [PROTECTED_GLOB], branch });
+    const { handlers, ctx, appended } = await boot({ protectedPaths: [PROTECTED_GLOB], branch, ...DELTA_LEVER });
 
     branch.push(...bashCall("bash1", 10));
     branch.push(...protectedRead("r1", 20));
     await handlers.get("session_start")!({}, ctx);
+    await startUsageGrowth(handlers, ctx);
     await render(branch, handlers, ctx); // prime: consume floor=0, single occurrence so far
 
     branch.push(...protectedRead("r2", 30));
 
-    // bootExtension's default ctx.getContextUsage() is 0.6, above the 0.5
-    // autoBudgetThreshold, so this turn_end flushes immediately.
+    // Usage jumped since the baseline turn, so this turn_end flushes.
     await handlers.get("turn_end")!(
       {
         message: { role: "assistant", content: [{ type: "toolCall", id: "bash1", name: "bash", arguments: {} }] },
@@ -1303,10 +1342,11 @@ describe("supersede floor cadence (spec 2026-09-07)", () => {
 
   it("an indexed flush whose unprotected result follows the older read leaves it verbatim (floor is positional)", async () => {
     const branch: any[] = [];
-    const { handlers, ctx, appended } = await boot({ protectedPaths: [PROTECTED_GLOB], branch });
+    const { handlers, ctx, appended } = await boot({ protectedPaths: [PROTECTED_GLOB], branch, ...DELTA_LEVER });
 
     branch.push(...protectedRead("r1", 10));
     await handlers.get("session_start")!({}, ctx);
+    await startUsageGrowth(handlers, ctx);
     await render(branch, handlers, ctx); // prime
 
     branch.push(...bashCall("bash1", 20));
@@ -1334,10 +1374,11 @@ describe("supersede floor cadence (spec 2026-09-07)", () => {
 
   it("a protected-only turn sets no floor", async () => {
     const branch: any[] = [];
-    const { handlers, ctx, appended } = await boot({ protectedPaths: [PROTECTED_GLOB], branch });
+    const { handlers, ctx, appended } = await boot({ protectedPaths: [PROTECTED_GLOB], branch, ...DELTA_LEVER });
 
     branch.push(...protectedRead("r1", 10));
     await handlers.get("session_start")!({}, ctx);
+    await startUsageGrowth(handlers, ctx);
     await render(branch, handlers, ctx); // prime
 
     branch.push(...protectedRead("r2", 30));
@@ -1492,7 +1533,7 @@ describe("supersede floor cadence (spec 2026-09-07)", () => {
 
   it("a skipped-trivial batch (below minBatchChars) sets no floor", async () => {
     const branch: any[] = [];
-    const { handlers, ctx, appended } = await boot({ protectedPaths: [PROTECTED_GLOB], branch });
+    const { handlers, ctx, appended } = await boot({ protectedPaths: [PROTECTED_GLOB], branch, ...DELTA_LEVER });
 
     // minBatchChars is overridden to 1 in this harness, so an
     // empty result (0 raw chars) is the only way to land below it and take the
@@ -1500,6 +1541,7 @@ describe("supersede floor cadence (spec 2026-09-07)", () => {
     branch.push(...bashCall("bash1", 10, ""));
     branch.push(...protectedRead("r1", 20));
     await handlers.get("session_start")!({}, ctx);
+    await startUsageGrowth(handlers, ctx);
     await render(branch, handlers, ctx); // prime
 
     branch.push(...protectedRead("r2", 30));
@@ -1532,9 +1574,10 @@ describe("supersede floor cadence (spec 2026-09-07)", () => {
   it("a partially deduped skipped-trivial batch counts only its alias in stubCount", async () => {
     const R = "R".repeat(400);
     const branch: any[] = [];
-    const { handlers, ctx, appended } = await boot({ protectedPaths: [PROTECTED_GLOB], branch });
+    const { handlers, ctx, appended } = await boot({ protectedPaths: [PROTECTED_GLOB], branch, ...DELTA_LEVER });
 
     await handlers.get("session_start")!({}, ctx);
+    await startUsageGrowth(handlers, ctx);
     await fireTurn(handlers, ctx, branch, "bashOrig", R, 1);
     expect(appended.some((e) => e.type === "context-prune-index")).toBe(true);
 
@@ -1562,7 +1605,7 @@ describe("supersede floor cadence (spec 2026-09-07)", () => {
 
   it("a skipped-oversized batch (summary longer than raw) sets no floor", async () => {
     const branch: any[] = [];
-    const { handlers, ctx, appended } = await boot({ protectedPaths: [PROTECTED_GLOB], branch });
+    const { handlers, ctx, appended } = await boot({ protectedPaths: [PROTECTED_GLOB], branch, ...DELTA_LEVER });
 
     // A 1-char raw result clears minBatchChars=1 (not trivial) but the mocked
     // summarizer's decorated output is always longer than 1 char, so
@@ -1570,6 +1613,7 @@ describe("supersede floor cadence (spec 2026-09-07)", () => {
     branch.push(...bashCall("bash1", 10, "x"));
     branch.push(...protectedRead("r1", 20));
     await handlers.get("session_start")!({}, ctx);
+    await startUsageGrowth(handlers, ctx);
     await render(branch, handlers, ctx); // prime
 
     branch.push(...protectedRead("r2", 30));
@@ -1613,10 +1657,11 @@ describe("supersede floor cadence (spec 2026-09-07)", () => {
     // from the ordinary indexed-flush floor path already covered above.
     const R = "R".repeat(400);
     const branch: any[] = [];
-    const { handlers, ctx, appended } = await boot({ protectedPaths: [PROTECTED_GLOB], branch });
+    const { handlers, ctx, appended } = await boot({ protectedPaths: [PROTECTED_GLOB], branch, ...DELTA_LEVER });
 
     branch.push(...protectedRead("r_old", 100));
     await handlers.get("session_start")!({}, ctx);
+    await startUsageGrowth(handlers, ctx);
     await render(branch, handlers, ctx); // prime: single occurrence so far
 
     branch.push(...bashCall("bashOrig", 500, R));
@@ -1726,10 +1771,11 @@ describe("supersede floor cadence (spec 2026-09-07)", () => {
     // high value (1000) arrives after, and the floor must stay clamped at the
     // min (10), not get overwritten by the later, higher call.
     const branch: any[] = [];
-    const { handlers, ctx } = await boot({ protectedPaths: [PROTECTED_GLOB], branch });
+    const { handlers, ctx } = await boot({ protectedPaths: [PROTECTED_GLOB], branch, ...DELTA_LEVER });
 
     branch.push(...protectedRead("r_mid", 500));
     await handlers.get("session_start")!({}, ctx);
+    await startUsageGrowth(handlers, ctx);
     await render(branch, handlers, ctx); // prime: single occurrence so far
 
     branch.push(...bashCall("bashLow", 10));
@@ -1799,7 +1845,7 @@ describe("session-wide live turn index (#16)", () => {
     const { handlers, ctx, appended } = await boot({ branch, autoBudgetThreshold: 0.5 });
     ctx.getContextUsage = () => ({ tokens: 900000, contextWindow: 1000000 });
     await handlers.get("session_start")!({}, ctx);
-    await fireTurn(handlers, ctx, ctx.sessionManager.getBranch(), "tc-new", "x".repeat(400), 0);
+    await endTurn(handlers, ctx, ctx.sessionManager.getBranch(), budgetSizedTurn("tc-new-1", "tc-new-2"), 0);
     const fm = appended.filter((e) => e.type === "context-prune-flush-metrics");
     expect(fm.length).toBe(1);
     expect((fm[0].data as any).trigger).toBe("budget");
@@ -1808,9 +1854,9 @@ describe("session-wide live turn index (#16)", () => {
 
   it("AC2: an already-summarized live batch is still dropped (no re-summarization)", async () => {
     const branch = [...textOnlyTurns(84, 1700000000000), frontierEntry(83, "tc-old")];
-    const { handlers, ctx, appended } = await boot({ branch, autoBudgetThreshold: 0.5 });
-    ctx.getContextUsage = () => ({ tokens: 900000, contextWindow: 1000000 });
+    const { handlers, ctx, appended } = await boot({ branch, ...DELTA_LEVER });
     await handlers.get("session_start")!({}, ctx);
+    await startUsageGrowth(handlers, ctx);
     await fireTurn(handlers, ctx, ctx.sessionManager.getBranch(), "tc-new", "x".repeat(400), 0);
     const callsAfterFirst = summarizerCalls;
     expect(appended.filter((e) => e.type === "context-prune-flush-metrics").length).toBe(1);
@@ -1825,8 +1871,8 @@ describe("session-wide live turn index (#16)", () => {
     const { handlers, ctx, appended } = await boot({ branch, autoBudgetThreshold: 0.5 });
     ctx.getContextUsage = () => ({ tokens: 900000, contextWindow: 1000000 });
     await handlers.get("session_start")!({}, ctx);
-    await fireTurn(handlers, ctx, ctx.sessionManager.getBranch(), "tc-a", "a".repeat(400), 0);
-    await fireTurn(handlers, ctx, ctx.sessionManager.getBranch(), "tc-b", "b".repeat(400), 1);
+    await endTurn(handlers, ctx, ctx.sessionManager.getBranch(), budgetSizedTurn("tc-a1", "tc-a2"), 0);
+    await endTurn(handlers, ctx, ctx.sessionManager.getBranch(), budgetSizedTurn("tc-b1", "tc-b2"), 1);
     const fm = appended.filter((e) => e.type === "context-prune-flush-metrics");
     expect(fm.length).toBe(2);
     expect((fm[1].data as any).trigger).toBe("budget");
@@ -1834,9 +1880,9 @@ describe("session-wide live turn index (#16)", () => {
 
   it("AC4: equal-index partial turn keeps only the suffix after the recorded call", async () => {
     const branch = [...textOnlyTurns(2, 1700000000000), frontierEntry(2, "tc-2")];
-    const { handlers, ctx, appended } = await boot({ branch, autoBudgetThreshold: 0.5 });
-    ctx.getContextUsage = () => ({ tokens: 900000, contextWindow: 1000000 });
+    const { handlers, ctx, appended } = await boot({ branch, ...DELTA_LEVER });
     await handlers.get("session_start")!({}, ctx);
+    growUsage(ctx);
     const t = Date.now();
     const assistant = { type: "message", message: { role: "assistant", content: [
       { type: "toolCall", id: "tc-1", name: "read", arguments: {} },
@@ -1847,7 +1893,10 @@ describe("session-wide live turn index (#16)", () => {
       type: "message", message: { role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text: "x".repeat(400) }], timestamp: t + 1 + i },
     }));
     ctx.sessionManager.getBranch().push(assistant, ...results);
-    await handlers.get("turn_end")!({ message: assistant.message, toolResults: results.map((r) => r.message), turnIndex: 0 }, ctx);
+    // Ending the same turn twice sets the usage baseline, then flushes.
+    for (let i = 0; i < 2; i++) {
+      await handlers.get("turn_end")!({ message: assistant.message, toolResults: results.map((r) => r.message), turnIndex: 0 }, ctx);
+    }
     const fm = appended.filter((e) => e.type === "context-prune-flush-metrics");
     expect(fm.length).toBe(1);
     expect((fm[0].data as any).stubCount).toBe(1);
@@ -1871,14 +1920,102 @@ describe("session-wide live turn index (#16)", () => {
   });
 });
 
-describe("sessions without a UI (#29)", () => {
-  it("still flushes mid-prompt on the turn_end budget trigger when ctx.hasUI is false", async () => {
+describe("budget flush floor (#52)", () => {
+  // Two turns, so two distinct sub-spill results are pending: the first ends far
+  // below every trigger, the second at the usage under test.
+  async function endSecondTurn(options: {
+    tokens: number;
+    contextWindow: number;
+    secondResultChars: number;
+    frontierGapThresholdTokens?: number;
+    metricsFail?: boolean;
+  }) {
     const branch: any[] = [];
-    const { handlers, ctx, appended } = await boot({ branch });
+    const { handlers, ctx, appended } = await boot({
+      branch, autoBudgetThreshold: 0.4, budgetTurnDelta: null, frontierGapThresholdTokens: options.frontierGapThresholdTokens ?? null,
+    });
+    ctx.getContextUsage = () => ({ tokens: 10, contextWindow: options.contextWindow });
+    await handlers.get("session_start")!({}, ctx);
+    await fireTurn(handlers, ctx, branch, "tc-a", "a".repeat(40_000), 0);
+
+    ctx.getContextUsage = () => ({ tokens: options.tokens, contextWindow: options.contextWindow });
+    const metrics = spyOn(contextMetrics, "computeContextMetrics");
+    const consoleError = spyOn(console, "error").mockImplementation(() => {});
+    if (options.metricsFail) metrics.mockImplementation(() => { throw new Error("metrics failed"); });
+    try {
+      await fireTurn(handlers, ctx, branch, "tc-b", "b".repeat(options.secondResultChars), 1);
+      const flushes = appended.filter((e) => e.type === "context-prune-flush-metrics").map((e) => e.data as any);
+      return {
+        flushes: flushes.map((f) => [f.trigger, f.metrics.frontierGapTokens]),
+        metricsCalls: metrics.mock.calls.length,
+      };
+    } finally {
+      metrics.mockRestore();
+      consoleError.mockRestore();
+    }
+  }
+
+  // A started flush samples the metrics once more for its own entry, so a
+  // flushing turn makes one gate call plus one entry call.
+  it.each([
+    ["19,999 pending tokens on a 1M window", { tokens: 301_000, contextWindow: 1_000_000, secondResultChars: 39_996 }, [], 1],
+    ["20,000 pending tokens on a 1M window", { tokens: 301_000, contextWindow: 1_000_000, secondResultChars: 40_000 }, [["budget", 20_000]], 2],
+    ["usage one token below the 200k-window ceiling", { tokens: 79_999, contextWindow: 200_000, secondResultChars: 40_000 }, [], 0],
+    ["usage at the 200k-window ceiling", { tokens: 80_000, contextWindow: 200_000, secondResultChars: 40_000 }, [["budget", 20_000]], 2],
+    ["a failed snapshot", { tokens: 301_000, contextWindow: 1_000_000, secondResultChars: 40_000, metricsFail: true }, [], 1],
+    ["both gates met", { tokens: 301_000, contextWindow: 1_000_000, secondResultChars: 40_000, frontierGapThresholdTokens: 15_000 }, [["budget", 20_000]], 2],
+    ["only the frontier-gap gate met", { tokens: 301_000, contextWindow: 1_000_000, secondResultChars: 39_996, frontierGapThresholdTokens: 15_000 }, [["frontier-gap", 19_999]], 2],
+    ["a failed snapshot shared by both gates", { tokens: 301_000, contextWindow: 1_000_000, secondResultChars: 40_000, frontierGapThresholdTokens: 15_000, metricsFail: true }, [], 1],
+  ])("turn_end boundary: %s", async (_name, options, flushes, metricsCalls) => {
+    expect(await endSecondTurn(options)).toEqual({ flushes, metricsCalls });
+  });
+
+  it("labels a budget-sized flush of reload-recovered work \"rearmed\"", async () => {
+    const { handlers, ctx, appended } = await boot({ branch: budgetSizedTurn("tc-a", "tc-b"), autoBudgetThreshold: 0.5, budgetTurnDelta: null });
+    await handlers.get("session_start")!({}, ctx);
+    await endTurn(handlers, ctx, ctx.sessionManager.getBranch(), textOnlyTurns(1, Date.now()).slice(1), 1);
+    const fm = appended.filter((e) => e.type === "context-prune-flush-metrics").map((e) => e.data as any);
+    expect(fm.map((f) => [f.trigger, f.metrics.frontierGapTokens])).toEqual([["rearmed", 20_000]]);
+  });
+
+  it("gates, /pruner status, and flush metrics share the model-visible gap, and the footer shows none of it", async () => {
+    const branch: any[] = [];
+    const { handlers, commands, ctx, appended, notifications } = await boot({
+      branch, autoBudgetThreshold: null, budgetTurnDelta: null, frontierGapThresholdTokens: 2000,
+    });
+    const footer: unknown[] = [];
+    ctx.ui.setStatus = (_id: string, text?: string) => footer.push(text);
+    await handlers.get("session_start")!({}, ctx);
+
+    // Metadata alone would put the first 1,000-token result past the threshold.
+    branch.push = (...entries: any[]) => {
+      for (const entry of entries) {
+        if (entry.message?.role === "toolResult") entry.message.details = { diff: "d".repeat(40_000) };
+      }
+      return Array.prototype.push.apply(branch, entries);
+    };
+    await fireTurn(handlers, ctx, branch, "tc-a", "a".repeat(4000), 0);
+    expect(appended.some((e) => e.type === "context-prune-flush-metrics")).toBe(false);
+    await commands.get("pruner")!("status", ctx);
+    expect(notifications.at(-1)).toContain("frontier gap: 1.0k tokens");
+
+    await fireTurn(handlers, ctx, branch, "tc-b", "b".repeat(4000), 1);
+    const fm = appended.filter((e) => e.type === "context-prune-flush-metrics").map((e) => e.data as any);
+    expect(fm.map((f) => [f.trigger, f.metrics.frontierGapTokens])).toEqual([["frontier-gap", 2000]]);
+
+    expect(footer.length).toBeGreaterThan(0);
+    expect(footer.filter((text) => /gap|think|chain/i.test(String(text)))).toEqual([]);
+  });
+});
+
+describe("sessions without a UI (#29)", () => {
+  it("still flushes mid-prompt at turn_end when ctx.hasUI is false", async () => {
+    const branch: any[] = [];
+    const { handlers, ctx, appended } = await boot({ branch, autoBudgetThreshold: 0.5, budgetTurnDelta: null });
     ctx.hasUI = false;
     await handlers.get("session_start")!({}, ctx);
 
-    await fireTurn(handlers, ctx, branch, "tc-b", "b".repeat(800), 0);
+    await endTurn(handlers, ctx, branch, budgetSizedTurn("tc-a", "tc-b"), 0);
 
     const fm = appended.filter((e) => e.type === "context-prune-flush-metrics");
     expect(fm.length).toBe(1);
@@ -2300,8 +2437,8 @@ describe("final flush after the run settles (#37)", () => {
       expect(branchReads).toBe(0);
     });
 
-    it("a turn that crosses the context budget starts no flush", async () => {
-      const { handlers, ctx, appended, branch } = await finishedRun({ autoBudgetThreshold: 0.5 });
+    it("a turn whose usage jumps starts no flush", async () => {
+      const { handlers, ctx, appended, branch } = await finishedRun(DELTA_LEVER);
       const callsBefore = summarizerCalls;
       const writtenBefore = appended.length;
 
@@ -2372,8 +2509,8 @@ describe("final flush after the run settles (#37)", () => {
       expect(appended.slice(writtenBefore)).toEqual([]);
     });
 
-    it("a budget flush in flight is aborted, releases the turn, and writes nothing", async () => {
-      const { handlers, ctx, appended, branch } = await finishedRun({ autoBudgetThreshold: 0.5 });
+    it("a mid-run flush in flight is aborted, releases the turn, and writes nothing", async () => {
+      const { handlers, ctx, appended, branch } = await finishedRun(DELTA_LEVER);
       const { release, seen } = heldSummarizer();
       const callsBefore = summarizerCalls;
       ctx.getContextUsage = () => ({ tokens: 600000, contextWindow: 1000000 });
@@ -2605,7 +2742,7 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
   function makeClosedChain(
     index: number,
     startTs: number,
-    opts: { toolName?: string; args?: Record<string, unknown>; text?: string } = {},
+    opts: { toolName?: string; args?: Record<string, unknown>; text?: string; budgetSized?: boolean } = {},
   ) {
     const id = `tc-${index}`;
     const toolName = opts.toolName ?? "read";
@@ -2636,7 +2773,12 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
       type: "message",
       message: { role: "assistant", content: [{ type: "text", text: `done ${index}` }], timestamp: startTs + 1500 },
     };
-    return { entries: [user, assistant, result, closing], assistant, result, startTs, id };
+    if (opts.budgetSized) {
+      const [call, ...results] = budgetSizedTurn(id, `${id}-more`);
+      results.forEach((entry, i) => { entry.message.timestamp = startTs + 1000 + i; });
+      return { entries: [user, call, ...results, closing], assistant: call, result: results[0], results, startTs, id };
+    }
+    return { entries: [user, assistant, result, closing], assistant, result, results: [result], startTs, id };
   }
 
   async function runClosedChain(handlers: Map<string, any>, ctx: any, branch: any[], chain: ReturnType<typeof makeClosedChain>) {
@@ -2715,11 +2857,11 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
       }
 
       const triggerFlushForChain = async (chainIndex: number) => {
-        const chain = makeClosedChain(chainIndex, baseTs + chainIndex * 3000);
+        const chain = makeClosedChain(chainIndex, baseTs + chainIndex * 3000, { budgetSized: trigger === "auto-budget" });
         branch.push(...chain.entries);
         if (trigger === "settled") {
           await handlers.get("turn_end")!(
-            { message: chain.assistant.message, toolResults: [chain.result.message], turnIndex: chainIndex },
+            { message: chain.assistant.message, toolResults: chain.results.map((r) => r.message), turnIndex: chainIndex },
             ctx,
           );
           const done = nextFlushDone(appended);
@@ -2729,7 +2871,7 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
           return chain;
         }
         await handlers.get("turn_end")!(
-          { message: chain.assistant.message, toolResults: [chain.result.message], turnIndex: chainIndex },
+          { message: chain.assistant.message, toolResults: chain.results.map((r) => r.message), turnIndex: chainIndex },
           ctx,
         );
         return chain;
@@ -2741,7 +2883,7 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
       expect(appended.filter((e) => e.type === "context-prune-index").length).toBeGreaterThan(0);
       expect(appended.filter((e) => e.type === "context-prune-chain")).toHaveLength(0);
       const renderedAt7 = await renderContext(branch, handlers, ctx);
-      expect(toolResultText(renderedAt7, chain6.id)).not.toBe("x".repeat(400));
+      expect(toolResultText(renderedAt7, chain6.id)).not.toBe(chain6.result.message.content[0].text);
 
       // 8th closed chain: 5 waiting chains cross default minBatchChains=5 -> compress 5 oldest, keep newest 3 raw.
       if (trigger === "delta") ratio = 0.4;
@@ -2755,6 +2897,13 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
         baseTs + 3 * 3000,
         baseTs + 4 * 3000,
       ]);
+
+      const flushes = appended.filter((e) => e.type === "context-prune-flush-metrics").map((e) => e.data as any);
+      if (trigger === "auto-budget") expect(flushes.map((f) => f.trigger)).toEqual(["budget", "budget"]);
+      if (trigger === "delta") {
+        expect(flushes.map((f) => f.trigger)).toEqual(["delta", "delta"]);
+        for (const flush of flushes) expect(flush.metrics.frontierGapTokens).toBeLessThan(20_000);
+      }
     },
   );
 
@@ -2808,9 +2957,10 @@ describe("warm chain batching compatibility with existing pruning mechanisms", (
       minBatchChains: null,
       protectedPaths: [PROTECTED_GLOB],
       branch,
-      autoBudgetThreshold: 0.5,
+      ...DELTA_LEVER,
     });
     await handlers.get("session_start")!({}, ctx);
+    await startUsageGrowth(handlers, ctx);
     // Prime: consume session_start floor=0 while only one occurrence of PROTECTED_PATH exists.
     await renderContext(branch, handlers, ctx);
 

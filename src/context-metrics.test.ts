@@ -266,8 +266,7 @@ describe("computeContextMetrics", () => {
   test("frontierGapTokens: null frontier -> whole branch counted", () => {
     const msgs = [userMsg(100), assistantWithTools(200, ["tc1", "tc2"]), toolResult(300, "tc1"), toolResult(310, "tc2")];
     const result = computeContextMetrics(msgs, null, noSummarized, noProtected);
-    const expected = Math.round(JSON.stringify(msgs[2]).length / 4) + Math.round(JSON.stringify(msgs[3]).length / 4);
-    expect(result.frontierGapTokens).toBe(expected);
+    expect(result.frontierGapTokens).toBe(4); // "output" twice: 6 chars rounds to 2 tokens per message
   });
 
   test("frontierGapTokens: image blocks use a flat estimate instead of base64 length", () => {
@@ -277,37 +276,29 @@ describe("computeContextMetrics", () => {
       result.content.push({ type: "image", data: "A".repeat(137000), mimeType: "image/png" });
       msgs.push(result);
     }
-    const expected = msgs.slice(2).reduce((sum, msg) => {
-      const stub = { ...msg, content: msg.content.map((block: any) => block.type === "image" ? { type: "image" } : block) };
-      return sum + Math.round((JSON.stringify(stub).length + 1600 * 4) / 4);
-    }, 0);
     const result = computeContextMetrics(msgs, null, noSummarized, noProtected);
-    expect(result.frontierGapTokens).toBe(expected);
-    expect(result.frontierGapTokens).toBeLessThan(20000);
+    expect(result.frontierGapTokens).toBe(3 * Math.round(("screenshot".length + 1600 * 4) / 4));
   });
 
   test("frontierGapTokens: boundary mid-turn split excludes at-or-before calls, includes later calls in same turn", () => {
     const msgs = [userMsg(100), assistantWithTools(200, ["tc1", "tc2"]), toolResult(300, "tc1"), toolResult(310, "tc2")];
     const frontier = fullFrontier({ lastAttemptedToolCallId: "tc1", lastAttemptedTurnIndex: 0 });
     const result = computeContextMetrics(msgs, frontier, noSummarized, noProtected);
-    const expected = Math.round(JSON.stringify(msgs[3]).length / 4); // only tc2's result
-    expect(result.frontierGapTokens).toBe(expected);
+    expect(result.frontierGapTokens).toBe(2); // only tc2's result
   });
 
   test("frontierGapTokens: bare-id miss (id not present in the matched turn) -> whole branch counted", () => {
     const msgs = [userMsg(100), assistantWithTools(200, ["tc1", "tc2"]), toolResult(300, "tc1"), toolResult(310, "tc2")];
     const frontier = fullFrontier({ lastAttemptedToolCallId: "tc-does-not-exist", lastAttemptedTurnIndex: 0 });
     const result = computeContextMetrics(msgs, frontier, noSummarized, noProtected);
-    const expected = Math.round(JSON.stringify(msgs[2]).length / 4) + Math.round(JSON.stringify(msgs[3]).length / 4);
-    expect(result.frontierGapTokens).toBe(expected);
+    expect(result.frontierGapTokens).toBe(4); // "output" twice: 6 chars rounds to 2 tokens per message
   });
 
   test("frontierGapTokens: turn index not found in branch -> whole branch counted", () => {
     const msgs = [userMsg(100), assistantWithTools(200, ["tc1"]), toolResult(300, "tc1")];
     const frontier = fullFrontier({ lastAttemptedToolCallId: "tc1", lastAttemptedTurnIndex: 99 });
     const result = computeContextMetrics(msgs, frontier, noSummarized, noProtected);
-    const expected = Math.round(JSON.stringify(msgs[2]).length / 4);
-    expect(result.frontierGapTokens).toBe(expected);
+    expect(result.frontierGapTokens).toBe(2);
   });
 
   test("frontierGapTokens: excludes a toolResult whose occurrence key is already summarized", () => {
@@ -335,15 +326,48 @@ describe("computeContextMetrics", () => {
     expect(result.frontierGapTokens).toBe(0);
   });
 
-  test("exact-value pin: frontierGapTokens equals Math.round(JSON.stringify(msg).length / 4) for a single toolResult", () => {
-    const result_msg = toolResult(300, "tc1", "bash", "a fixed output payload");
-    const msgs = [userMsg(100), assistantWithTools(200, ["tc1"]), result_msg];
-    const result = computeContextMetrics(msgs, null, noSummarized, noProtected);
-    expect(result.frontierGapTokens).toBe(Math.round(JSON.stringify(result_msg).length / 4));
+  const fourChars = { type: "text", text: "abcd" };
+  const image = { type: "image", data: "A".repeat(4000), mimeType: "image/png" };
+  test.each([
+    ["text blocks", [fourChars, fourChars], 2],
+    ["string content", "abcdefgh", 2],
+    ["an image block", [image], 1600],
+    ["text beside an image", [fourChars, image], 1601],
+    ["text beside an unknown block", [fourChars, { type: "audio", data: "z".repeat(4000) }], 1],
+    ["text beside a text block whose text is not a string", [{ type: "text", text: { nested: "z".repeat(4000) } }, fourChars], 1],
+    ["an empty array", [], 0],
+    ["an empty string", "", 0],
+    ["null content", null, 0],
+    ["missing content", undefined, 0],
+  ])("frontierGapTokens counts model-visible content only: %s", (_name, content, expected) => {
+    const msgs = [userMsg(100), assistantWithTools(200, ["tc1"]), { ...toolResult(300, "tc1"), content }];
+    expect(computeContextMetrics(msgs, null, noSummarized, noProtected).frontierGapTokens).toBe(expected);
+  });
+
+  test("frontierGapTokens ignores tool-result metadata, while largestChainSharePct still sizes it", () => {
+    const measure = (metadata: Record<string, unknown>) => computeContextMetrics(
+      [
+        userMsg(100), assistantWithTools(200, ["tc1"]), { ...toolResult(300, "tc1", "bash", "abcd"), ...metadata }, assistantText(400),
+        userMsg(500), assistantText(600),
+      ],
+      null,
+      noSummarized,
+      (name, args, nested) => isProtected(name, args, DEFAULT_CONFIG, nested),
+    );
+    const bare = measure({});
+    const withMetadata = measure({
+      details: { diff: "d".repeat(4000) },
+      usage: { input: 1000, output: 1000 },
+      durationMs: 123456,
+      nestedCalls: { complete: true, calls: [{ id: "nested", name: "bash", arguments: { command: "ls" }, status: "ok" }] },
+    });
+    expect(bare.frontierGapTokens).toBe(1);
+    expect(withMetadata.frontierGapTokens).toBe(1);
+    expect(withMetadata.largestChainSharePct).toBeGreaterThan(bare.largestChainSharePct);
   });
 
   test("frontierGapTokens: a toolCall id reused in a LATER turn (past the boundary) still counts its result — exclusion is positional, not id-global", () => {
-    const laterResult = toolResult(700, "tc1", "bash", "y".repeat(196)); // ~49 tokens
+    const laterResult = toolResult(700, "tc1", "bash", "y".repeat(196)); // 49 tokens
     const msgs = [
       userMsg(100),
       assistantWithTools(200, ["tc1"]), // turn 0 — this is the boundary turn
@@ -355,8 +379,7 @@ describe("computeContextMetrics", () => {
     ];
     const frontier = fullFrontier({ lastAttemptedToolCallId: "tc1", lastAttemptedTurnIndex: 0 });
     const result = computeContextMetrics(msgs, frontier, noSummarized, noProtected);
-    const expected = Math.round(JSON.stringify(laterResult).length / 4);
-    expect(result.frontierGapTokens).toBe(expected);
+    expect(result.frontierGapTokens).toBe(49);
   });
 
   test("frontierGapTokens: args pairing for a reused id uses the nearest preceding assistant's toolCall, not a global id map", () => {
@@ -385,7 +408,6 @@ describe("computeContextMetrics", () => {
       toolName === "read" && typeof (args as any)?.path === "string" && (args as any).path.includes("/skills/");
     const result = computeContextMetrics(msgs, null, noSummarized, isProtected);
     // turn 0's result (unprotected args) counts; turn 1's result (protected args) is excluded.
-    const expected = Math.round(JSON.stringify(msgs[2]).length / 4);
-    expect(result.frontierGapTokens).toBe(expected);
+    expect(result.frontierGapTokens).toBe(2);
   });
 });

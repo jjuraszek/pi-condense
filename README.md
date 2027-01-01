@@ -78,7 +78,7 @@ pi-condense treats a session without a UI (`pi -p`, `--mode json`, an SDK host w
 
 ### Settings for subagent children
 
-pi-condense reads its settings from the agent directory's `settings.json` at each session start or resume: children use the top-level session's values unless their launch overrides them. Children closed when they report send no final flush, so most need no override. To give one agent type its own values, use pi-cohort's `settings` override (8.1.0 or later). This one makes long-running children prune mid-run once they reach 80% of the context window:
+pi-condense reads its settings from the agent directory's `settings.json` at each session start or resume: children use the top-level session's values unless their launch overrides them. Children closed when they report send no final flush, so most need no override. To give one agent type its own values, use pi-cohort's `settings` override (8.1.0 or later). This one makes long-running children prune mid-run once they reach 80% of the context window with at least 20,000 tokens of tool output pending:
 
 ```json
 { "condense": { "autoBudgetThreshold": 0.8 } }
@@ -130,6 +130,8 @@ Three metrics the pruner cannot yet reclaim - open-cycle thinking tokens, larges
 
 - `/pruner status` prints a `--- context ---` block: `thinking:`, `chain share:`, `frontier gap:`, plus a `rearmed: yes` line while a reload-rearm probe (below) has recoverable work armed.
 - Each flush attempt (every outcome, including empty/error) writes one `context-prune-flush-metrics` session entry with the pre-flush snapshot - session-log-only, never added to what the model sees, and not reconstructed on reload. A flush cut short by `session_shutdown` writes none.
+
+The frontier gap estimates pending tool output as the model sees it: visible text at 4 characters per token plus 1,600 tokens per image, excluding tool-result metadata.
 
 These are most informative for long single-chain sessions where Phase 3 (chain compression) never gets a closed chain to act on - see [PRUNING.md § Single-chain sessions](PRUNING.md#single-chain-sessions) for the limitation and config guidance, and [PRUNING.md § Reload rearm](PRUNING.md#reload-rearm) for how a reload with recoverable pending work re-arms the automatic flush trigger.
 
@@ -204,7 +206,7 @@ A `settings.json` that cannot be read as a JSON object is never overwritten by a
 |---|---|---|
 | `enabled` | `false` | Master switch (or just use `/pruner on`) |
 | `summarizerModel` | `"default"` | Pin a cheap model instead of reusing your active one - see the plan-by-plan table in [doc/configuration.md](doc/configuration.md#choosing-a-summarizer-model) |
-| `autoBudgetThreshold` | `null` | Fraction (e.g. `0.8`) of the context window that force-flushes everything mid-run instead of waiting for the final reply; the trigger point is capped at 300k tokens |
+| `autoBudgetThreshold` | `null` | Fraction (e.g. `0.8`) of the context window that triggers a mid-run flush of all pending work, capped at 300k tokens. Only this trigger waits for 20,000 tokens of pending tool output ([a tenth of a 200k window](doc/configuration.md#token-budget-auto-flush)). `budgetTurnDelta` and `frontierGapThresholdTokens` can flush earlier. Otherwise, pending work flushes when a UI run settles or at the next prompt. |
 | `frontierGapThresholdTokens` | `null` | Opt-in absolute-token flush trigger: fires at `turn_end` once the un-pruned tail past the prune frontier reaches N tokens, regardless of window size; recommended starting value `80000` |
 | `maxImagesPerRequest` | `null` | Once a request carries more than N images, the oldest become a text note (in cache-friendly steps of half of N) so a long session stays under a provider's per-request image limit; applies even with pruning off. `null` = built-in limit for the model's API (Anthropic Messages: 100; others: no cap); a number overrides it for every API |
 | `protectedTools` / `protectedPaths` | `[]` / `["**/skills/**/*.md", "**/gauntlet-overrides.md", "**/gauntlet.md"]` | Tool names / path globs that bypass summarization, including reads made inside codemode scripts through the result's recorded nested calls (`nestedCalls`). A protected scripted read stays verbatim and is not stubbed by a later read of the same path; only direct reads can supersede earlier reads when their delivered lines cover them and the cache-rewrite cadence allows it. An incomplete nested-call record (over 8 KiB of arguments per call, 32 KiB total, 256 calls, or a call still running when the script ends) keeps the whole result inline verbatim regardless of `protectedPaths`, even when it is large enough to spill to a file. `protectedPaths: []` disables path matching only |

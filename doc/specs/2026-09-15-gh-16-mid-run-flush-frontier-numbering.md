@@ -1,5 +1,6 @@
 # Mid-run auto-flush: derive live turn index from the session branch
 
+> **Superseded by:** [doc/specs/2027-01-01-gh-52-budget-flush-floor.md](./2027-01-01-gh-52-budget-flush-floor.md) - Testing (Integration (AC7))
 **Ticket:** jjuraszek/pi-condense#16
 **Date:** 2026-09-15
 **Predecessor:** none

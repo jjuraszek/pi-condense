@@ -1,5 +1,6 @@
 # Custom-message chain anchors + opt-in frontier-gap flush trigger (gh-13)
 
+> **Superseded by:** [doc/specs/2027-01-01-gh-52-budget-flush-floor.md](./2027-01-01-gh-52-budget-flush-floor.md) - Group B (Gate wiring, Cost), Testing (Integration)
 Ticket: [jjuraszek/pi-condense#13](https://github.com/jjuraszek/pi-condense/issues/13)
 
 ## Problem

@@ -209,9 +209,9 @@ describe("idle cleanup", () => {
     }
   });
 
-  it("skips idle cleanup for an unawaited budget flush still in flight at submission", async () => {
+  it("skips idle cleanup for an unawaited mid-run flush still in flight at submission", async () => {
     const branch = closedChainBranch(Date.now() - 240 * 60_000, 2);
-    const harness = await boot(branch, false, { autoBudgetThreshold: 0.8 }, { minBatchChars: 0, chainCompression: { minBatchChains: 1 } });
+    const harness = await boot(branch, false, { budgetTurnDelta: 0.1 }, { minBatchChars: 0, chainCompression: { minBatchChains: 1 } });
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
     let entered!: () => void;
@@ -223,8 +223,10 @@ describe("idle cleanup", () => {
     });
     let flush: Promise<unknown> | undefined;
     try {
+      const turn = { turnIndex: 1, message: branch[5].message, toolResults: [branch[6].message] };
+      await harness.fire("turn_end", turn); // sets the usage baseline
       harness.ctx.getContextUsage = () => ({ tokens: 190000, contextWindow: 200000 });
-      flush = harness.fire("turn_end", { turnIndex: 1, message: branch[5].message, toolResults: [branch[6].message] });
+      flush = harness.fire("turn_end", turn);
       await started;
       expect(summarize).toHaveBeenCalledTimes(1);
       await harness.submit();

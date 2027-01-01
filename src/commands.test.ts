@@ -37,6 +37,7 @@ function setupPrunerCommand(overrides: {
   getRearmed?: () => boolean;
   getContextMetrics?: (ctx: any) => ContextMetricsSnapshot;
   save?: (config: ContextPruneConfig) => Promise<void>;
+  config?: Partial<ContextPruneConfig>;
 } = {}) {
   let handler: (args: string, ctx: any) => Promise<void>;
   let complete: (prefix: string) => { value: string }[];
@@ -51,7 +52,7 @@ function setupPrunerCommand(overrides: {
     registerMessageRenderer() {},
   };
 
-  const currentConfig = { value: { ...DEFAULT_CONFIG, enabled: true } };
+  const currentConfig = { value: { ...DEFAULT_CONFIG, enabled: true, ...overrides.config } };
 
   registerCommands(
     pi,
@@ -103,9 +104,9 @@ const RETIRED_SETTINGS = [
 const USER_DOCS = ["README.md", "doc/configuration.md"];
 const readDoc = (path: string) => readFileSync(join(import.meta.dir, "..", path), "utf-8");
 
-async function openSettings(save: (config: ContextPruneConfig) => Promise<void> = async () => {}) {
+async function openSettings(save: (config: ContextPruneConfig) => Promise<void> = async () => {}, config: Partial<ContextPruneConfig> = {}) {
   initTheme("dark");
-  const harness = setupPrunerCommand({ save });
+  const harness = setupPrunerCommand({ save, config });
   await harness.run("settings");
   const list = harness.overlay.children.find((child) => child instanceof SettingsList) as SettingsList;
   const ids = (list as unknown as { items: { id: string }[] }).items.map((item) => item.id);
@@ -189,7 +190,29 @@ describe("retained surface documentation", () => {
   });
 });
 
+describe("budget flush floor documentation", () => {
+  it.each([...USER_DOCS, "PRUNING.md"])("%s documents the budget floor and the visible-content gap estimate", (path) => {
+    const lines = readDoc(path).split("\n");
+    expect(lines.some((line) => line.includes("autoBudgetThreshold") && /20,000/.test(line))).toBe(true);
+    expect(lines.some((line) => /frontier.?gap/i.test(line) && /visible/.test(line) && /1,600/.test(line) && /metadata/.test(line))).toBe(true);
+  });
+
+  it("names no footer suffix and no shared JSON estimate", () => {
+    expect(readDoc("doc/configuration.md")).not.toMatch(/footer suffix|context-pressure suffix/);
+    expect(readDoc("PRUNING.md")).not.toContain("the same estimate the frontier-gap trigger uses");
+  });
+});
+
 describe("/pruner settings descriptions", () => {
+  it.each([["off", null], ["enabled", 0.4]])("describes the autoBudgetThreshold pending-output floor while %s", async (_state, autoBudgetThreshold) => {
+    const { harness, list } = await openSettings(undefined, { autoBudgetThreshold });
+    list.selectItem("autoBudgetThreshold");
+
+    const rendered = harness.overlay.render(2000).join("\n");
+    const required = ["20,000", "visible text", "1,600 tokens per image", "metadata"];
+    expect(required.filter((phrase) => !rendered.includes(phrase))).toEqual([]);
+  });
+
   it("describes protectedPaths through the settings overlay", async () => {
     const { harness, list } = await openSettings();
     list.selectItem("protectedPaths");

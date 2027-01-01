@@ -2,6 +2,8 @@
 
 > **Superseded by:** [doc/specs/2026-09-29-image-honest-pruning.md](./2026-09-29-image-honest-pruning.md) - "Measurement convention" for image blocks only
 > **Superseded by:** [doc/specs/2027-01-01-gh-51-condense-namespace-automatic-controls.md](./2027-01-01-gh-51-condense-namespace-automatic-controls.md) - Component 3: per-attempt flush-metrics entry (manual trigger and runtime delivery routing)
+> **Superseded by:** [doc/specs/2027-01-01-gh-52-budget-flush-floor.md](./2027-01-01-gh-52-budget-flush-floor.md) - Component 1: metrics module (Measurement convention, Frontier gap)
+> **Superseded by:** [doc/specs/2027-01-01-gh-52-budget-flush-floor.md](./2027-01-01-gh-52-budget-flush-floor.md) - Goals (Metrics (AC 2) footer widget), Component 4: surfacing (Footer widget), Testing (footer suffix), Documentation impact (footer metrics-suffix state)
 
 Implements [jjuraszek/pi-condense#6](https://github.com/jjuraszek/pi-condense/issues/6): long single-chain sessions expose two compounding gaps - no observability into what the pruner *cannot* see (open-cycle thinking, chain dominance, frontier gap), and reloads discarding the in-memory `pendingBatches` queue, which strands the automatic flush trigger even though the branch-rescan data path could recover the work.
 

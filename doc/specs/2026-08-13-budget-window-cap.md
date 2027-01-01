@@ -1,5 +1,7 @@
 # Budget-trigger window ceiling (300k)
 
+> **Superseded by:** [doc/specs/2027-01-01-gh-52-budget-flush-floor.md](./2027-01-01-gh-52-budget-flush-floor.md) - Design (Threshold trigger), Effect
+> **Superseded by:** [doc/specs/2027-01-01-gh-52-budget-flush-floor.md](./2027-01-01-gh-52-budget-flush-floor.md) - Edge cases (threshold firing rows), Documentation impact (threshold wording)
 Both token-budget flush triggers scale off the host-reported model context window, which makes them unreachable on huge-window models. This spec caps the window the triggers reason about at 300,000 tokens, without adding a setting.
 
 Origin: [jjuraszek/pi-condense#7](https://github.com/jjuraszek/pi-condense/issues/7) - not its title (which asked for a threshold trigger that already shipped), but the reporter's follow-up comment.

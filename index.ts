@@ -883,18 +883,29 @@ export default function (pi: ExtensionAPI) {
     // the gate below must still run.
     if (!pushedBatch && !rearmedPending) return;
 
+    // One metrics attempt per turn_end, shared by the budget and frontier-gap
+    // gates. A failed attempt is not retried: both gates fail closed on it.
+    let metricsAttempted = false;
+    let gateMetrics: ContextMetricsSnapshot | undefined;
+    const getGateMetrics = (): ContextMetricsSnapshot | undefined => {
+      if (!metricsAttempted) {
+        metricsAttempted = true;
+        gateMetrics = computeMetricsSnapshot(ctx);
+      }
+      return gateMetrics;
+    };
+
     // Token-budget auto-flush: an additional trigger. When context usage crosses
-    // autoBudgetThreshold, compact the queued batches now instead of waiting for
-    // the run to settle. The pendingBatches.length-or-rearmed
+    // autoBudgetThreshold with enough pending output, compact the queued batches
+    // now instead of waiting for the run to settle. The pendingBatches.length-or-rearmed
     // guard makes an already-drained, non-rearmed queue a no-op.
     const usage = ctx.getContextUsage?.();
-    const budgetHit = shouldBudgetFlush(usage, currentConfig.value.autoBudgetThreshold);
+    const budgetHit = shouldBudgetFlush(usage, currentConfig.value.autoBudgetThreshold, getGateMetrics);
     const deltaHit = shouldDeltaFlush(usage, previousFraction, currentConfig.value.budgetTurnDelta);
     // Frontier-gap auto-flush (opt-in): absolute un-pruned tail size, for huge
-    // windows where fractional thresholds never trip. Threshold null (default)
-    // skips the metrics snapshot entirely; a failed snapshot fails closed.
+    // windows where fractional thresholds never trip.
     const gapThreshold = currentConfig.value.frontierGapThresholdTokens;
-    const gapHit = gapThreshold != null && shouldFrontierGapFlush(computeMetricsSnapshot(ctx), gapThreshold);
+    const gapHit = gapThreshold != null && shouldFrontierGapFlush(getGateMetrics(), gapThreshold);
     // Update the per-turn baseline; leave it unchanged when tokens is null (e.g.
     // right after a compaction) so the next real reading compares to the last known.
     const f = usageFraction(usage);

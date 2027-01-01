@@ -9,19 +9,27 @@ import type { ContextMetricsSnapshot } from "./types.js";
 // enters through the denominator instead (delta * min(window, CAP)).
 export const MAX_BUDGET_WINDOW = 300_000;
 
+// Usage stays above the level once crossed, so without a floor every later turn
+// would flush its own small tail and rewrite the cached prefix each time.
+export const MIN_BUDGET_FRONTIER_GAP = 20_000;
+
 /**
- * True iff a budget-triggered flush should fire: at `threshold` of the model's
- * window, or at MAX_BUDGET_WINDOW tokens, whichever comes first. Computes the
- * level ourselves rather than using ContextUsage.percent (a 0–100 value, null
- * when tokens is null). tokens is also null right after a compaction — guarded here.
+ * True iff a budget-triggered flush should fire: usage at `threshold` of the
+ * model's window, or at MAX_BUDGET_WINDOW tokens, whichever comes first, and at
+ * least MIN_BUDGET_FRONTIER_GAP pending tokens. Computes the level ourselves
+ * rather than using ContextUsage.percent (a 0-100 value, null when tokens is
+ * null). tokens is also null right after a compaction - guarded here.
+ * `getSnapshot` runs only once the level is met.
  */
 export function shouldBudgetFlush(
   usage: ContextUsage | undefined,
   threshold: number | null,
+  getSnapshot: () => ContextMetricsSnapshot | undefined,
 ): boolean {
   if (threshold == null || threshold <= 0 || threshold > 1) return false;
   if (!usage || usage.tokens == null || !(usage.contextWindow > 0)) return false;
-  return usage.tokens >= Math.min(MAX_BUDGET_WINDOW, threshold * usage.contextWindow);
+  if (usage.tokens < Math.min(MAX_BUDGET_WINDOW, threshold * usage.contextWindow)) return false;
+  return shouldFrontierGapFlush(getSnapshot(), MIN_BUDGET_FRONTIER_GAP);
 }
 
 /**

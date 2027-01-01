@@ -11,7 +11,7 @@ import {
 } from "./types.js";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { SETTINGS_KEY, saveConfig, persistConfig } from "./config.js";
-import { MAX_BUDGET_WINDOW } from "./budget.js";
+import { MAX_BUDGET_WINDOW, MIN_BUDGET_FRONTIER_GAP } from "./budget.js";
 import { formatTokens, formatCost, formatCompactCount } from "./stats.js";
 import { Container, Text, SettingsList, type SettingItem } from "@earendil-works/pi-tui";
 import { DynamicBorder, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
@@ -144,11 +144,12 @@ function pruneStatusLineDescription(config: ContextPruneConfig): string {
 
 function autoBudgetThresholdDescription(config: ContextPruneConfig): string {
   const cap = `${MAX_BUDGET_WINDOW / 1000}k`;
+  const floor = `at least ${MIN_BUDGET_FRONTIER_GAP.toLocaleString("en-US")} estimated tokens of tool output are pending. Pending output counts visible text and 1,600 tokens per image, not tool-result metadata.`;
   if (config.autoBudgetThreshold == null) {
-    return `Token-budget auto-flush: force a prune when context usage reaches this share of the window (or ${cap} tokens, whichever comes first). Currently off. Pick a percentage to enable.`;
+    return `Token-budget auto-flush: force a prune when context usage reaches this share of the window (or ${cap} tokens, whichever comes first) and ${floor} Currently off. Pick a percentage to enable.`;
   }
   const pct = Math.round(config.autoBudgetThreshold * 100);
-  return `Token-budget auto-flush: force a prune when context usage reaches ${pct}% of the window or ${cap} tokens, whichever comes first. The ${cap} ceiling keeps this reachable on huge-window models. Set to Off to disable.`;
+  return `Token-budget auto-flush: force a prune when context usage reaches ${pct}% of the window or ${cap} tokens, whichever comes first, and ${floor} The ${cap} ceiling keeps this reachable on huge-window models. Set to Off to disable.`;
 }
 
 function protectedToolsDisplay(list: string[]): string {
